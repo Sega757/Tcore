@@ -1,0 +1,55 @@
+# S2 container results (L4) - 2026-10-27T00:41:13Z
+
+S2 benchmark  iterations=500 (+20 warmup)  sqlite=3.45.1
+db=/tmp/s2/run1.sqlite
+host=Linux 6.18.44-fc-v165 x86_64 py3.12.3 cpus=1  wall=2.14s
+
+metric (milliseconds)                  n       p50       p95       p99       max      mean
+(a) fsync commit (intent tx)         500     0.337     0.511     0.749     1.435     0.365
+(b) hot path tick->request           500     0.979     1.266     2.295     3.682     1.031
+
+(a) fsync histogram
+     250-500   us    471  ########################################
+     500-1000  us     26  ##
+    1000-2500  us      3  #
+
+(b) hot path histogram
+     500-1000  us    281  ########################################
+    1000-2500  us    216  ###############################
+    2500-5000  us      3  #
+
+S2 benchmark  iterations=500 (+20 warmup)  sqlite=3.45.1
+db=/tmp/s2/run2.sqlite
+host=Linux 6.18.44-fc-v165 x86_64 py3.12.3 cpus=1  wall=2.09s
+
+metric (milliseconds)                  n       p50       p95       p99       max      mean
+(a) fsync commit (intent tx)         500     0.342     0.515     0.604     2.299     0.366
+(b) hot path tick->request           500     0.959     1.164     1.967     2.895     0.989
+
+(a) fsync histogram
+     250-500   us    467  ########################################
+     500-1000  us     29  ##
+    1000-2500  us      4  #
+
+(b) hot path histogram
+     500-1000  us    339  ########################################
+    1000-2500  us    159  ###################
+    2500-5000  us      2  #
+
+S2 benchmark  iterations=500 (+20 warmup)  sqlite=3.45.1
+db=/tmp/s2/run3.sqlite
+host=Linux 6.18.44-fc-v165 x86_64 py3.12.3 cpus=1  wall=2.17s
+
+metric (milliseconds)                  n       p50       p95       p99       max      mean
+(a) fsync commit (intent tx)         500     0.341     0.502     0.656     1.307     0.367
+(b) hot path tick->request           500     0.982     1.542     2.234     4.534     1.068
+
+(a) fsync histogram
+     250-500   us    471  ########################################
+     500-1000  us     25  ##
+    1000-2500  us      4  #
+
+(b) hot path histogram
+     500-1000  us    286  ########################################
+    1000-2500  us    212  ##############################
+    2500-5000  us      2  #

@@ -1,0 +1,16 @@
+{
+  "bounds": {
+    "max_order_notional": ["10", "50"],
+    "stop_loss_pct": ["0.5", "3"],
+    "take_profit_pct": ["0.5", "6"],
+    "max_slippage_bps": ["5", "30"],
+    "max_tick_age_ms": ["500", "1500"]
+  },
+  "params": {
+    "max_order_notional": "20",
+    "stop_loss_pct": "1.5",
+    "take_profit_pct": "3",
+    "max_slippage_bps": "10",
+    "max_tick_age_ms": "1000"
+  }
+}
