@@ -1,203 +1,117 @@
-# tcore — headless spot trading core (Binance Spot **Testnet** only)
+# tcore — hardening overlay v0.2.0 (reviewed)
 
-A single-process Python 3.12 / asyncio trading core built for correctness under failure:
-every order has a write-ahead intent fsync'd before it is sent, the exchange is the source of
-truth, every boot runs a fail-closed reconcile, and any unexplained state stops trading
-(`HALTED_NEEDS_RECONCILE`) instead of guessing. Paper/testnet only: the config refuses any base
-URL other than `https://testnet.binance.vision`.
+[![Python](https://img.shields.io/badge/python-%3E%3D3.12-blue)](https://www.python.org/)
+![Scope](https://img.shields.io/badge/scope-testnet%20%2F%20paper%20only-red)
+![Status](https://img.shields.io/badge/integration-manual%20%2F%20unverified-orange)
 
-> Not financial software and not a strategy: the bundled breakout signal exists only to drive
-> the system end to end.
+This archive is a **reviewed hardening add-on for** [`Sega757/tcore`](https://github.com/Sega757/tcore). It is **not a replacement for the upstream repository and does not contain its complete existing source tree**. It includes five self-contained hardening modules, focused tests, and a manual integration patch guide for the current upstream layout.
 
----
+The upstream project currently describes itself as a Binance Spot Testnet-only core and its package metadata requires Python `>=3.12`. Preserve the upstream testnet-only restriction and its existing license when applying this overlay. Do not use this bundle to enable real-money trading or to bypass the configured testnet boundary.
 
-## 1. Architecture
+## What changed in this review
 
-```
-presentation   cli.py (argparse) · runner.py (wiring, loops, shutdown) · operator.py (report/resolve)
-               benchmark.py (spike S2) · smoke.py (spikes S3/S4) · settings.py
-application    StartupReconcile · ProcessTick · ProtectionService · EmergencyClose · EngineCoordinator
-               BreakoutSignalSource · ports (ExchangePort, StateRepositoryPort, ClockPort, AlertPort,
-               ParamGatePort, SignalSourcePort)
-domain         frozen Position + state_hash · FSM · deterministic ids · quantize · pricing · reconcile
-               (pure, no I/O, Decimal only)
-infrastructure SQLite WAL repo (single writer thread, synchronous=FULL) · Binance REST (HMAC) / WS
-               bookTicker · Pydantic config + bounds · logging alert sink · system clock
-sim            stateful in-process Binance simulator (real HTTP/WS on localhost) for tests/benchmarks
-```
+The submitted v0.2.0 draft was not accepted verbatim. The review found and corrected these issues in the new modules:
 
-Dependencies point inward only. The domain never imports I/O; the application only knows ports.
+1. **Monotonic time reversal:** the original helper clamped a backwards timestamp difference to zero. This could conceal a wrong clock domain. The revised helper raises `ValueError`.
+2. **Rate-limit accounting:** order-count headers were parsed but not included in the gate; observations could remain stale; a shorter subsequent 429 pause could shorten a previous pause; `Retry-After` parsing used binary float. The revised module handles weight and order counters separately, expires them conservatively, preserves the longest pause, parses seconds with `Decimal`, and rounds milliseconds upward.
+3. **Single-instance lock:** the original lock could fail when the DB parent directory did not exist and did not enforce permissions on an existing file. The revised POSIX lock creates the parent directory, applies mode `0600`, rejects symlink-following where supported, and cleans up its descriptor on acquisition failures.
+4. **Account-risk startup recovery:** the original approach could release a reservation for a `CLOSED` position after a crash-before-settlement, erasing daily-loss history. The revised reconciliation only releases a reservation with no position row or an `ABANDONED` row; an open reservation attached to `CLOSED` or `DUST` stops for operator review.
+5. **Commission valuation:** a single BNB→quote rate for all fills is not necessarily an execution-time valuation. The revised P&L helper requires an explicit `PnlFill` wrapper carrying the quote value of each individual third-asset commission and fails closed if one is missing.
 
-### Position lifecycle
+The review also found integration defects in the original patch instructions. They are documented below; the integration changes are not claimed as applied.
 
-```
-PENDING_BUY ──IOC fill──▶ FILLED ──OCO intent──▶ PROTECTING ──ack──▶ PROTECTED_SL_TP ──TP/SL──▶ CLOSED
-     │ 0 fill / not found         (net < minQty/minNotional ▶ DUST)   │ OCO rejected
-     ▼                                                                 ▼
- ABANDONED                                              EMERGENCY_EXIT ──market sell──▶ CLOSED
-                                                               │ 3 attempts fail / unresolvable
-                                                               ▼
-                         OCO gone, not filled ─────────▶ RECONCILE_MISMATCH ──operator──▶ CLOSED | ABANDONED | PROTECTING
-```
+## Contents
 
-### Invariants the code enforces
-
-| Invariant | Where |
-|---|---|
-| `clientOrderId = "tcr_" + uuid5(...).hex` (36 chars), derived from strategy/symbol/signal/leg/attempt | `domain/ids.py` |
-| Entry: `PENDING_BUY` + ENTRY INTENT + the passed decision audit row commit in **one** transaction (one fsync) before the POST | `ProcessTickUseCase`, `insert_position_with_intent` |
-| Every FSM step re-seals `state_hash = sha256(9 fields)`; a mismatch on read halts | `domain/model.py`, `sqlite_repo.py` |
-| Unknown outcome (timeout/5xx) is never blindly retried: query by cid first; `/myTrades` loads fills | `orders.resolve_order`, `load_fills` |
-| Emergency sell `attempt` advances **only** on a definitive non-execution; unresolvable → `RECONCILE_MISMATCH` + HALT | `emergency_close.py` |
-| OCO attempts 0..2 (0 = original, 1..2 = operator re-protect): a list id is never reused | `ids`, `reconcile.py`, `operator.py` |
-| New entries blocked while any journal row is `UNKNOWN`, during 429 `Retry-After`, on stale ticks, on WS loss, on shutdown | `EngineCoordinator` |
-| Optimistic lock on every position update (`WHERE version = ?`) | `sqlite_repo.py` |
-
-### Runtime states (in memory)
-
-`STARTING → RECONCILING → RUNNING ↔ DEGRADED_NO_ENTRIES → HALTED_NEEDS_RECONCILE`
-
-Degrade reasons: `UNKNOWN_ORDERS`, `RATE_LIMIT`, `STALE:<SYM>`, `FEED:<SYM>`, `SHUTDOWN`.
-`HALTED_NEEDS_RECONCILE` is terminal for the process: the runner stops and exits with code 4;
-protective OCOs stay on the exchange.
-
----
-
-## 2. Install
-
-```bash
-python3.12 -m venv .venv && . .venv/bin/activate
-pip install -e '.[dev]'
-pytest                       # 387 tests, ~7 s, no network (localhost only)
-ruff check src tests && ruff format --check src tests && mypy
+```text
+.
+├── README.md
+├── CHANGELOG.md
+├── CONTRIBUTING.md
+├── SECURITY.md
+├── LICENSE_NOTICE.md
+├── SOURCE_AND_VERIFICATION.md
+├── docs/
+│   └── hardening/
+│       ├── PATCHES.md
+│       └── REVIEW_FINDINGS.md
+├── src/tcore/
+│   ├── domain/timing.py
+│   ├── application/account_risk.py
+│   └── infrastructure/
+│       ├── account_risk_repo.py
+│       ├── rate_limit.py
+│       └── single_instance.py
+├── tests/
+│   ├── domain/test_timing.py
+│   ├── application/test_account_risk_gate.py
+│   └── infrastructure/
+│       ├── test_rate_limit.py
+│       └── test_single_instance.py
+├── validation_fixture/
+│   └── tcore/domain/quantize.py
+└── .github/workflows/hardening-overlay.yml
 ```
 
-Runtime dependencies: `aiohttp`, `pydantic` (v2). Everything else is stdlib.
+`validation_fixture/` is **test-only**. It mirrors the public constructor contract of the upstream `Fill` dataclass so the isolated tests can execute without copying or impersonating upstream project source. Do not add it to the production package. The included GitHub Actions workflow runs only this overlay's isolated checks; it does not replace the upstream test/quality workflow.
 
-## 3. Configuration
+## Modules
 
-Secrets and paths come from the environment (or `--env-file`; real environment variables win):
-
-| Variable | Meaning |
-|---|---|
-| `BINANCE_API_KEY`, `BINANCE_API_SECRET` | **testnet** keys (16–128 alphanumerics) |
-| `BINANCE_BASE_URL` | must be `https://testnet.binance.vision` (WS: `wss://stream.testnet.binance.vision`) |
-| `TCORE_DB_PATH` | SQLite file (WAL; keep it on a local disk, not NFS) |
-| `TCORE_STRATEGY_ID` | `[A-Za-z0-9_-]{1,64}`, part of every client order id |
-| `TCORE_SYMBOLS` | e.g. `BTCUSDT` or `BTCUSDT,ETHUSDT` |
-| `TCORE_RESERVED_BALANCES` | optional `BTC=1.0,ETH=0.5`: holdings that are **not** the strategy's. Testnet accounts come pre-funded; without a reserve the startup reconcile sees that balance as a `GHOST_POSITION` and halts. |
-
-`config/params.example.json` holds `bounds` (operator ranges) and `params` (values inside them).
-Both are additionally clamped by hard envelopes in code:
-
-| Field | Hard envelope |
-|---|---|
-| `max_order_notional` | 5 – 1000 USDT |
-| `stop_loss_pct` | 0.1 – 10 % |
-| `take_profit_pct` | 0.1 – 20 % |
-| `max_slippage_bps` | 1 – 100 bps (also the stop-limit offset below the stop) |
-| `max_tick_age_ms` | 100 – 5000 ms |
-
-JSON numbers are parsed as `Decimal`; floats never enter the system.
-
-## 4. CLI
-
-```bash
-cp .env.example .env   # fill testnet keys
-tcore run            --config config/params.example.json --env-file .env
-tcore reconcile      --config config/params.example.json --env-file .env --show
-tcore reconcile      --config config/params.example.json --env-file .env --resolve <position_id> --action CLOSE|PROTECT|ABANDON [--force]
-tcore benchmark-s2   --iterations 500 --db-path /path/on/target/disk/s2.sqlite [--json]
-tcore smoke-testnet  --config config/params.example.json --env-file .env [--symbol BTCUSDT] [--verify-orders]
-```
-
-| Exit code | Meaning |
-|---|---|
-| 0 | OK (clean shutdown, report RUN, smoke PASS) |
-| 1 | usage error or operator request refused |
-| 2 | configuration invalid |
-| 3 | halted at startup: reconcile verdict HALT, trading never started |
-| 4 | halted at runtime |
-| 5 | startup failed (exchange unreachable, storage error) |
-
-`run`: SQLite (pragmas verified) → REST + time sync → `exchangeInfo` filters → **startup reconcile**
-→ only then WS `bookTicker` (one connection per symbol) and the protected-position sync loop
-(`sync_interval_ms`, default 2000). WS stall/close → `DEGRADED_NO_ENTRIES`, reconnect with exponential
-backoff + jitter (500 ms … 30 s), REST time resync, back to `RUNNING` after the first fresh tick.
-`SIGINT`/`SIGTERM`: entries are blocked at once, the step in flight finishes (a tick handler is never
-cancelled mid-request), every per-symbol lock is awaited, then WS, HTTP session and SQLite close.
-
-`reconcile --show` is a dry run (no writes): DB vs exchange per symbol, the verdict the startup
-reconcile would reach, `UNKNOWN` journal rows and the latest `decision_audit_log` entries. Exit 3 if
-trading would not start.
-
-`reconcile --resolve` only accepts `RECONCILE_MISMATCH` positions whose `state_hash` verifies, and
-always writes an `OPERATOR` audit row (`guardrails_passed=1`, with the evidence it checked):
-- `CLOSE` — the position is flat (sold by hand / by the exchange). Refused unless the exchange shows
-  no own open orders and a dust base balance above the reserve (`--force` overrides, and is audited).
-- `ABANDON` — nothing was ever bought. Same checks as `CLOSE`.
-- `PROTECT` — re-arm protection for the base balance actually held: stop/take from the current
-  price and params, `PROTECTING` + a fresh OCO intent (next attempt id) committed atomically, OCO
-  submitted. If the exchange rejects it, the emergency exit runs.
-
-## 5. Spikes
-
-### S2 — fsync and hot-path latency (`benchmark-s2`)
-Real SQLite on the given path (`WAL`, `synchronous=FULL`), real REST adapter against the in-process
-simulator, real `ProcessTickUseCase`. Reports nearest-rank p50/p95/p99/max and a histogram for
-(a) one `update_position_with_intent` commit and (b) tick → freshness → ParamGate → gates → entry
-commit → the moment the IOC request is issued (network excluded). **Run it on the VDS disk**:
-
-```bash
-tcore benchmark-s2 --iterations 2000 --db-path /var/lib/tcore/s2-$(date +%s).sqlite
-```
-
-Accept if (b) p99 ≤ 20 ms (ADR-0 A3). Container measurement (L4, 3 × 500 iterations, ext4 on virtio,
-1 vCPU, SQLite 3.45.1): (a) p50 0.34 / p99 0.60–0.75 / max 1.3–2.3 ms; (b) p50 0.96–0.98 /
-p99 1.97–2.30 / max 2.9–4.5 ms.
-A virtualised disk may acknowledge flushes from a host cache, so the VDS run is what closes S2.
-
-### S3 / S4 — order semantics on the real testnet (`smoke-testnet --verify-orders`)
-Read-only checks first (`/time`, `/exchangeInfo`, `/ticker/price`, 3 WS ticks). With
-`--verify-orders` it places and cancels minimal testnet orders:
-- **S3**: resting GTC buy far below market; the same `newClientOrderId` again while open must be
-  rejected; after cancel, reuse is attempted and the observed behaviour is reported.
-- **S4**: buys a minimal lot by IOC if needed, places the OCO with `aboveType=LIMIT_MAKER` /
-  `belowType=STOP_LOSS_LIMIT`, verifies both legs are open, cancels the list, sells the lot back.
-All smoke orders are cancelled in `finally`. Smoke orders carry the tcore prefix: if cleanup ever
-fails, `tcore run` will halt on `ORPHAN_ORDER` until they are cancelled on the exchange.
-The logic is verified offline against the simulator; only a live run closes S3/S4.
-
-## 6. Runbook (what to do for each HALT code)
-
-Always start with `tcore reconcile --show`. Positions keep their OCO protection on the exchange
-while the process is down. Never edit `positions_state` by hand: a changed row fails `state_hash`.
-
-| HALT / alert code | Meaning | Action |
+| File | Responsibility | Integration state |
 |---|---|---|
-| `STATE_CORRUPTION` | a stored position fails `state_hash` | Stop. Restore the DB from backup or inspect the row; trading cannot resume on a corrupted row. Compare with the exchange (orders, balance) before anything else. |
-| `ORPHAN_ORDER` | tcore-prefixed order open on the exchange that no active position expects (e.g. leftover smoke order) | Cancel it on the testnet UI/API, then `run`. |
-| `GHOST_POSITION` | base balance above dust with no active position | Either set `TCORE_RESERVED_BALANCES` (holdings are not ours) or sell the balance, then `run`. |
-| `PROTECTION_MISSING` | position protected in DB, OCO gone, balance still there | Position moves to `RECONCILE_MISMATCH`. Check the exchange: if you want protection back, `--resolve <id> --action PROTECT`; if you sold by hand, `--action CLOSE`. |
-| `REQUIRES_OPERATOR` | state the classifier will not guess about (e.g. `FILLED` with OCO open, or `RECONCILE_MISMATCH`) | Read the reason in `--show`; for `RECONCILE_MISMATCH` use `--resolve`. |
-| `EMERGENCY_EXIT_FAILED` | 3 market sells failed or an outcome stayed unknown | Position is `RECONCILE_MISMATCH`. Sell manually on the exchange, then `--action CLOSE`. |
-| `ENTRY_UNRESOLVED` | entry IOC still open / not found while a decision was required | `--show`; usually resolves on the next `run` (reconcile re-queries by cid). If the order is truly open, cancel it first. |
-| `PROTECTION_UNRESOLVED` | OCO outcome unknown twice | Restart: reconcile acknowledges an open OCO or resubmits with the same ids. |
-| `INTERMEDIATE_STATE_AFTER_ERROR` | an error interrupted an entry/protection/emergency step | Restart: the startup reconcile finishes the step from the journal. |
-| `EXCHANGE_BAN` | HTTP 418 or 403 (WAF) | Wait out the ban (`Retry-After`), check request rates / IP, then `run`. |
-| `EXCHANGE_AUTH` | invalid key, IP whitelist, permissions | Fix keys (Spot trading enabled, IP allowed), then `run`. |
-| `EXCHANGE_PROTOCOL` | response did not match the API contract | Possible API change: do not resume; capture logs, update the adapter, re-run `smoke-testnet`. |
-| `CLOCK_DRIFT` | time resync failed (RTT/offset beyond limits) | Check NTP (`chronyc tracking`), network latency to the venue; then `run`. |
-| `RECONCILE_FAILED`, `RECONCILE_INVARIANT`, `UNCONFIGURED_SYMBOL` | reconcile could not complete / active position on a symbol not in `TCORE_SYMBOLS` | Fix connectivity or `TCORE_SYMBOLS`, then `run`. |
-| `STORAGE_FAILURE`, `UNEXPECTED_ERROR`, `STARTUP_FAILED` | storage error or a bug | Keep logs and the DB; investigate before restarting. |
-| `DUST_POSITION`, `DUST_RESIDUAL`, `RATE_LIMITED`, `EMERGENCY_REJECTED` | warnings, not halts | No action required; recurring `RATE_LIMITED` means lowering request rate. |
+| `domain/timing.py` | Monotonic elapsed-time helpers and UTC-day boundary | Complete standalone module; P1 wiring required |
+| `application/account_risk.py` | Quote-asset exposure, daily-loss and open-position gate; reservation lifecycle; fill P&L helper | Complete standalone module; P3 wiring **blocked** |
+| `infrastructure/account_risk_repo.py` | SQLite ledger adapter with Decimal text storage and idempotent settlement | Complete standalone module; P3 wiring **blocked** |
+| `infrastructure/rate_limit.py` | Weight/order counter parser, window guard, and monotonic pause accounting | Complete standalone module; P5 wiring required |
+| `infrastructure/single_instance.py` | POSIX `flock` sidecar guard | Complete standalone module; P6 wiring required |
 
-Deploy as a systemd service with `Restart=no` (a halt must not auto-restart into a loop) and
-`KillSignal=SIGTERM`, `TimeoutStopSec=45` (longer than `shutdown_grace_s`).
+## Verification performed for this archive
 
-## 7. Open items (UNVERIFIED)
-- **S2** on the VDS disk (container numbers above are L4 for the container only).
-- **S3** `newClientOrderId` reuse after a final status on the real testnet.
-- **S4** live OCO parameter names, WS endpoint, `/ticker/price`, `Retry-After` units.
-- Testnet accounts being pre-funded (motivates `TCORE_RESERVED_BALANCES`): from memory, confirm on first `--show`.
-- Hard envelopes are developer assumptions.
+- **51 focused tests passed** in this session using Python `3.13.5` and `pytest 9.0.2`.
+- `compileall` is included as a separate syntax check in the verification record.
+- Tests exercise isolated modules using the test-only `Fill` fixture. They do **not** prove integration with the full upstream repository.
+- The full upstream suite, Python 3.12 CI, Ruff, mypy, dependency audit, VDS benchmark, and Testnet order-contract tests were **not run in this session**.
+- This archive does not claim an L4 result for the entire project or that upstream integration is complete.
+
+Run the isolated tests from this directory:
+
+```bash
+PYTHONPATH=validation_fixture:src python -m pytest -q
+python -m compileall -q src tests validation_fixture
+```
+
+After applying any integration patch to a real checkout, run the upstream suite and its declared quality gates on Python 3.12:
+
+```bash
+python -m pytest
+ruff check src tests
+ruff format --check src tests
+mypy
+```
+
+Those commands are a checklist, **not reported results**.
+
+## Important limitations
+
+- **Account-risk wiring remains blocked.** Reserving account exposure and writing the existing ENTRY intent currently occur in separate transactions. Startup recovery can release an orphan reservation, but every successful, failed, abandoned, and terminal path must be wired and crash-reconciled before daily-loss accounting can be called complete.
+- **Daily P&L is per quote asset.** No cross-quote currency conversion is implemented. Third-asset commissions require execution-time quote valuations per fill. Partial-close accounting is out of scope.
+- **Rate-limit tracking is conservative, not authoritative.** The module handles response `REQUEST_WEIGHT` and `ORDERS` counters. It does not implement a complete `RAW_REQUESTS` counter, shared-IP coordination, or all server-side reset semantics. The threshold (default 80%) is an operator-selected early-degrade guard, not an exchange guarantee.
+- **P1/P2/P4/P5/P6/P7 require manual integration** and their complete repository-level tests.
+- `PARTIALLY_FILLED`, OCO leg finality, and other live venue semantics remain unmodified pending independent contract verification. Do not infer them from the simulator or from this overlay.
+- POSIX `flock` is a local process-coordination mechanism; it is not a distributed lock and must not be treated as safe coordination over arbitrary network filesystems.
+- No mainnet support is included or authorized by this package. Keep the upstream Testnet-only configuration boundary intact.
+
+## Integration order
+
+1. Read [`docs/hardening/REVIEW_FINDINGS.md`](docs/hardening/REVIEW_FINDINGS.md).
+2. Apply additive schema/index changes and the independent P1/P2/P4/P5/P6/P7 patches one vertical slice at a time.
+3. Treat P3 as **BLOCKED** until the transaction/recovery design in [`PATCHES.md`](docs/hardening/PATCHES.md) is completed and tested; do not advertise the daily-loss limit as an enforced guard yet.
+4. Run the full upstream checks on a clean checkout and update evidence status from actual results only.
+
+## References
+
+- [Upstream repository](https://github.com/Sega757/tcore)
+- [Binance Spot REST API — general information and limits](https://developers.binance.com/en/docs/products/spot/rest-api)
+- [Python `fcntl.flock`](https://docs.python.org/3/library/fcntl.html)
+- [SQLite WAL](https://www.sqlite.org/wal.html)
+
+See [`SOURCE_AND_VERIFICATION.md`](SOURCE_AND_VERIFICATION.md) for source provenance and evidence boundaries.
