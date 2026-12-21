@@ -43,10 +43,27 @@ pytest
 ruff check src tests
 ruff format --check src tests
 mypy
-
-CLIBashtcore run --config config/params.example.json --env-file .env
+CLI
+Bash
+tcore run --config config/params.example.json --env-file .env
 tcore reconcile --config config/params.example.json --env-file .env --show
 tcore reconcile --config config/params.example.json --env-file .env --resolve <position_id> --action CLOSE|PROTECT|ABANDON
 tcore benchmark-s2 --iterations 2000 --db-path /var/lib/tcore/s2.sqlite --json
 tcore smoke-testnet --config config/params.example.json --env-file .env --symbol BTCUSDT --verify-orders
-S2 Benchmark EvidenceMeasured via tcore benchmark-s2 in a container environment (ext4/virtio, 1 vCPU, SQLite 3.45.1, 3x500 iterations, network RTT excluded):Metricp50p99MaxGateIntent WAL commit0.34 ms0.60-0.75 ms1.3-2.3 ms-Tick to IOC issued0.96-0.98 ms1.97-2.30 ms2.9-4.5 msp99 <= 20 msCaveat: virtualized disks can acknowledge fsync from host cache. Bare-metal or target VDS runs are required before treating S2 numbers as production evidence.Open & Unverified ItemsS2 on target VDS disk (container measurements above are container-only evidence).S3/S4 live Binance Spot Testnet checks: PARTIALLY_FILLED finality, clientOrderId reuse after terminal statuses, partial OCO-leg behavior, and Retry-After units.Hardening v0.2.0 track: atomic transaction unifying AccountRiskGate reservation with ENTRY intent and all exit settlements, monotonic clock for tick freshness and backoff, separate REQUEST_WEIGHT vs ORDERS tracking, single-instance flock, explicit HTTP 451 handling, and runtime exchangeInfo refresh.LicenseApache License 2.0. See LICENSE.
+S2 Benchmark Evidence
+Measured via tcore benchmark-s2 in a container environment (ext4/virtio, 1 vCPU, SQLite 3.45.1, 3x500 iterations, network RTT excluded):
+
+Metric	p50	p99	Max	Gate
+Intent WAL commit	0.34 ms	0.60-0.75 ms	1.3-2.3 ms	-
+Tick to IOC issued	0.96-0.98 ms	1.97-2.30 ms	2.9-4.5 ms	p99 <= 20 ms
+Caveat: virtualized disks can acknowledge fsync from host cache. Bare-metal or target VDS runs are required before treating S2 numbers as production evidence.
+
+Open & Unverified Items
+S2 on target VDS disk (container measurements above are container-only evidence).
+
+S3/S4 live Binance Spot Testnet checks: PARTIALLY_FILLED finality, clientOrderId reuse after terminal statuses, partial OCO-leg behavior, and Retry-After units.
+
+Hardening v0.2.0 track: atomic transaction unifying AccountRiskGate reservation with ENTRY intent and all exit settlements, monotonic clock for tick freshness and backoff, separate REQUEST_WEIGHT vs ORDERS tracking, single-instance flock, explicit HTTP 451 handling, and runtime exchangeInfo refresh.
+
+License
+Apache License 2.0. See LICENSE.
