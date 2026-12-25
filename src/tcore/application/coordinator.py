@@ -28,6 +28,7 @@ from tcore.application.errors import (
     RateLimitExceededError,
 )
 from tcore.application.ports import (
+    REJECT_CODE_RE,
     AlertPort,
     AlertSeverity,
     ClockPort,
@@ -43,7 +44,6 @@ REASON_UNKNOWN_ORDERS = "UNKNOWN_ORDERS"
 REASON_RATE_LIMIT = "RATE_LIMIT"
 REASON_SHUTDOWN = "SHUTDOWN"
 
-_REJECT_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 _SANITISE_RE = re.compile(r"[^A-Z0-9_]+")
 
 
@@ -63,7 +63,7 @@ def normalize_reject_code(reason: str | None) -> str:
     if reason.startswith("FEED:"):
         return "FEED_UNAVAILABLE"
     candidate = _SANITISE_RE.sub("_", reason.upper()).strip("_")[:64]
-    if _REJECT_CODE_RE.fullmatch(candidate):
+    if REJECT_CODE_RE.fullmatch(candidate):
         return candidate
     return "ENTRIES_BLOCKED"
 

@@ -20,7 +20,7 @@ from tcore.domain.errors import InvariantViolationError
 from tcore.domain.model import Position
 from tcore.domain.quantize import Fill, SymbolFilters, require_decimal
 
-_REJECT_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+REJECT_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 
 
 class OrderStatus(str, Enum):
@@ -129,7 +129,7 @@ class AuditRecord:
         if self.guardrails_passed and self.reject_code is not None:
             raise InvariantViolationError("passed decision cannot carry reject_code")
         if not self.guardrails_passed and (
-            not isinstance(self.reject_code, str) or not _REJECT_CODE_RE.fullmatch(self.reject_code)
+            not isinstance(self.reject_code, str) or not REJECT_CODE_RE.fullmatch(self.reject_code)
         ):
             raise InvariantViolationError("rejected decision requires reject_code like HARDWARE_REJECT")
 

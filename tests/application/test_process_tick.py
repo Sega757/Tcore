@@ -26,6 +26,7 @@ from tests.application.fakes import (
     cid,
     fill,
     make_env,
+    not_found,
     oco_ids,
     run,
 )
@@ -222,12 +223,11 @@ def test_oco_timeout_but_placed_is_acknowledged(tmp_path: Path) -> None:
         env = await ready(tmp_path)
         env.exchange.script = {"place_entry_ioc": [entry_fill()], "place_protective_oco": [OrderOutcomeUnknownError("t")]}
         env.exchange.orders[OCO.take_profit_id] = OrderResult(OCO.take_profit_id, "tp-1", OrderStatus.ACKED, Decimal(0))
-        env.exchange.query_script[OCO.take_profit_id] = [
-            OrderResult(OCO.take_profit_id, "tp-1", OrderStatus.ACKED, Decimal(0))
-        ] * 3
         pos = await env.ticks.on_entry_signal(EntrySignal("BTCUSDT", SIG))
         assert pos is not None and pos.state is PositionState.PROTECTED_SL_TP
         assert env.exchange.count("place_protective_oco") == 1
+        # the resting leg answers ACKED on the first direct probe: no resolve_order spin
+        assert env.clock.sleeps == []
         await env.repo.close()
 
     run(body())
@@ -459,10 +459,46 @@ def test_oco_unknown_tp_not_found_sl_open_acks(tmp_path: Path) -> None:
     async def body() -> None:
         env = await ready(tmp_path)
         env.exchange.script = {"place_entry_ioc": [entry_fill()], "place_protective_oco": [OrderOutcomeUnknownError("t")]}
-        env.exchange.query_script[OCO.stop_loss_id] = [OrderResult(OCO.stop_loss_id, "sl-1", OrderStatus.ACKED, Decimal(0))] * 3
+        env.exchange.query_script[OCO.stop_loss_id] = [OrderResult(OCO.stop_loss_id, "sl-1", OrderStatus.ACKED, Decimal(0))]
         pos = await env.ticks.on_entry_signal(EntrySignal("BTCUSDT", SIG))
         assert pos is not None and pos.state is PositionState.PROTECTED_SL_TP
         assert env.coordinator.halt_reason is None
+        assert env.clock.sleeps == []  # the SL leg answers on the first probe round
+        await env.repo.close()
+
+    run(body())
+
+
+# ---- fail-open hole closed: an unusable leg answer is never a silent ACK --------------
+
+
+def test_oco_unknown_leg_unknown_status_fails_closed(tmp_path: Path) -> None:
+    """OrderStatus.UNKNOWN is a valid OrderResult but is not an alive leg: never a silent ACK."""
+
+    async def body() -> None:
+        env = await ready(tmp_path)
+        env.exchange.script = {"place_entry_ioc": [entry_fill()], "place_protective_oco": [OrderOutcomeUnknownError("t")]}
+        env.exchange.query_script[OCO.take_profit_id] = [OrderResult(OCO.take_profit_id, "tp-x", OrderStatus.UNKNOWN, Decimal(0))]
+        pos = await env.ticks.on_entry_signal(EntrySignal("BTCUSDT", SIG))
+        assert pos is not None and pos.state is PositionState.PROTECTING  # not PROTECTED_SL_TP
+        assert env.coordinator.halt_reason == "PROTECTION_UNRESOLVED"
+        await env.repo.close()
+
+    run(body())
+
+
+@pytest.mark.parametrize("sl_status", [OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.EXPIRED, OrderStatus.REJECTED])
+def test_oco_tp_not_found_sl_terminal_fails_closed(tmp_path: Path, sl_status: OrderStatus) -> None:
+    async def body() -> None:
+        env = await ready(tmp_path)
+        env.exchange.script = {"place_entry_ioc": [entry_fill()], "place_protective_oco": [OrderOutcomeUnknownError("t")]}
+        env.exchange.query_script[OCO.take_profit_id] = [not_found(OCO.take_profit_id)]
+        env.exchange.query_script[OCO.stop_loss_id] = [OrderResult(OCO.stop_loss_id, "sl-x", sl_status, Decimal(0))]
+        pos = await env.ticks.on_entry_signal(EntrySignal("BTCUSDT", SIG))
+        assert pos is not None and pos.state is PositionState.PROTECTING  # not PROTECTED_SL_TP
+        assert env.coordinator.halt_reason == "PROTECTION_UNRESOLVED"
+        # a decisive SL answer ends probing on the first round, without extra sleeps
+        assert env.clock.sleeps == []
         await env.repo.close()
 
     run(body())

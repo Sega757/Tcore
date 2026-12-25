@@ -1,11 +1,14 @@
 """ProtectionService: FILLED -> PROTECTING (+ OCO intent, atomic) -> OCO -> PROTECTED_SL_TP.
 
 OCO rejected       -> EMERGENCY_EXIT and EmergencyCloseUseCase immediately.
-OCO outcome unknown -> query the take-profit leg by cid, then the stop-loss leg; both
-                       not found -> resubmit once with the same ids (safe: ids are unique
-                       among open orders); a leg already FILLED/CANCELED/EXPIRED/REJECTED
-                       is never silently ACKed -> PROTECTION_UNRESOLVED + HALT (fail closed,
-                       startup reconcile reclassifies with a fresh snapshot).
+OCO outcome unknown -> probe the take-profit leg, then the stop-loss leg (direct
+                       query_order, no resolve_order spin: a resting leg is ACKED, not a
+                       final status, and probing stops without an extra sleep the moment
+                       one leg answers); both legs NOT_FOUND -> resubmit once with the same
+                       ids (safe: ids are unique among open orders); a leg outside the alive
+                       whitelist (including FILLED/CANCELED/EXPIRED/REJECTED and an unusable
+                       UNKNOWN) is never silently ACKed -> PROTECTION_UNRESOLVED + HALT
+                       (fail closed, startup reconcile reclassifies with a fresh snapshot).
 """
 
 from __future__ import annotations
@@ -16,11 +19,12 @@ from decimal import Decimal
 from tcore.application.coordinator import EngineCoordinator
 from tcore.application.emergency_close import EmergencyCloseUseCase
 from tcore.application.errors import OrderOutcomeUnknownError, OrderRejectedError
-from tcore.application.orders import current_oco_ids, journal_status, resolve_order
+from tcore.application.orders import QUERY_ATTEMPTS, QUERY_INTERVAL_MS, current_oco_ids, journal_status
 from tcore.application.ports import (
     ClockPort,
     ExchangePort,
     OrderIntent,
+    OrderResult,
     OrderStatus,
     OrderStatusUpdate,
     RiskParams,
@@ -32,11 +36,13 @@ from tcore.domain.model import Position, PositionState
 from tcore.domain.pricing import protection_prices
 from tcore.domain.quantize import SymbolFilters, stop_limit_price_for_sell
 
-# Terminal leg outcomes after an unknown OCO submission: the protection already executed
-# (FILLED) or is gone (CANCELED/EXPIRED/REJECTED). Such a leg is never silently ACKed
-# into PROTECTED_SL_TP. PARTIALLY_FILLED is deliberately NOT here: partial OCO-leg
-# semantics stay UNVERIFIED until the live Testnet run (R&D Track 1).
-_GONE_OR_DONE = frozenset({OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.EXPIRED, OrderStatus.REJECTED})
+# Whitelist of exchange-side statuses that mean the OCO is still resting and may be ACKed
+# into PROTECTED_SL_TP. Everything else - FILLED/CANCELED/EXPIRED/REJECTED (the defense
+# already executed or is gone) and an unusable UNKNOWN - fails closed into
+# PROTECTION_UNRESOLVED. PARTIALLY_FILLED stays here (same treatment as before this
+# whitelist existed), but its partial-fill settlement semantics remain UNVERIFIED until
+# the live Testnet run (R&D Track 1).
+_ALIVE_LEG = frozenset({OrderStatus.ACKED, OrderStatus.PARTIALLY_FILLED})
 
 
 class ProtectionService:
@@ -106,27 +112,45 @@ class ProtectionService:
             return await self._emergency.run(emergency, filters)
         except OrderOutcomeUnknownError:
             await journal_status(self._repo, self._clock, oco.list_id, OrderStatus.UNKNOWN)
-            leg, _ = await resolve_order(self._exchange, self._clock, protecting.symbol, oco.take_profit_id)
-            if leg.status is OrderStatus.NOT_FOUND:
-                # the TP leg does not exist: the OCO may still be resting on the SL leg
-                leg, _ = await resolve_order(self._exchange, self._clock, protecting.symbol, oco.stop_loss_id)
-                if leg.status is OrderStatus.NOT_FOUND:
-                    if resubmitted:
-                        await self._coordinator.halt("PROTECTION_UNRESOLVED", f"{protecting.symbol}: OCO outcome unknown twice")
-                        return protecting
-                    return await self.submit(protecting, stop_limit_price, filters, resubmitted=True)
-            if leg.status in _GONE_OR_DONE:
-                # protection already executed or gone: ACKing would claim PROTECTED_SL_TP for a
-                # filled/cancelled defense. Fail closed; the startup reconcile reclassifies the
+            leg = await self._probe_oco_legs(protecting, oco)
+            if leg is not None and leg.status in _ALIVE_LEG:
+                # a leg is still resting on the exchange (ACKED or PARTIALLY_FILLED): the OCO is alive
+                return await self._acknowledge(protecting, oco.list_id, None)
+            if leg is not None:
+                # protection already executed or gone (FILLED/CANCELED/EXPIRED/REJECTED), or the
+                # exchange answered an unusable UNKNOWN: ACKing would claim PROTECTED_SL_TP for a
+                # defense that is not resting. Fail closed; the startup reconcile reclassifies the
                 # PROTECTING position with a fresh snapshot (MARK_CLOSED / SUBMIT_PROTECTION).
                 await self._coordinator.halt(
                     "PROTECTION_UNRESOLVED",
                     f"{protecting.symbol}: OCO leg {leg.client_order_id} is {leg.status.value} after unknown outcome",
                 )
                 return protecting
-            # leg still open on the exchange (NEW or PARTIALLY_FILLED): the OCO is alive
-            return await self._acknowledge(protecting, oco.list_id, None)
+            if resubmitted:
+                await self._coordinator.halt("PROTECTION_UNRESOLVED", f"{protecting.symbol}: OCO outcome unknown twice")
+                return protecting
+            return await self.submit(protecting, stop_limit_price, filters, resubmitted=True)
         return await self._acknowledge(protecting, oco.list_id, res.order_list_id)
+
+    async def _probe_oco_legs(self, protecting: Position, oco: ids.OcoClientOrderIds) -> OrderResult | None:
+        """First non-NOT_FOUND answer from the OCO legs (TP, then SL), or None when both stay
+        NOT_FOUND for QUERY_ATTEMPTS rounds.
+
+        Direct query_order probes instead of resolve_order: a resting OCO leg answers ACKED,
+        which is not a final status, so resolve_order would sleep through all its attempts
+        under the symbol lock. Here the loop ends immediately, without an extra sleep, the
+        moment one leg answers anything.
+        """
+        for round_n in range(QUERY_ATTEMPTS):
+            if round_n:
+                await self._clock.sleep_ms(QUERY_INTERVAL_MS)
+            tp = await self._exchange.query_order(protecting.symbol, oco.take_profit_id)
+            if tp.status is not OrderStatus.NOT_FOUND:
+                return tp
+            sl = await self._exchange.query_order(protecting.symbol, oco.stop_loss_id)
+            if sl.status is not OrderStatus.NOT_FOUND:
+                return sl
+        return None
 
     async def _acknowledge(self, protecting: Position, list_cid: str, order_list_id: str | None) -> Position:
         await self._repo.update_order_status(

@@ -51,11 +51,20 @@ class RiskSettlementService:
         self._alerts = alerts
 
     async def close_with_settlement(
-        self, position: Position, *, exit_exchange_order_ids: Sequence[str], filters: SymbolFilters
+        self,
+        position: Position,
+        *,
+        exit_exchange_order_ids: Sequence[str],
+        filters: SymbolFilters,
+        now_ms: int | None = None,
     ) -> Position:
-        """Transition to CLOSED with an atomic P&L fixation, or close and halt fail-closed."""
-        now_ms = self._clock.now_ms()  # one reading per transaction (UTC midnight must not skew)
-        closed = fsm.transition(position, fsm.ExitFilled(), now_ms)
+        """Transition to CLOSED with an atomic P&L fixation, or close and halt fail-closed.
+
+        ``now_ms`` lets a caller pin one wall-clock reading for the whole close (list-row
+        journal + FSM step + settlement) so a UTC-midnight boundary cannot split them.
+        """
+        ts = self._clock.now_ms() if now_ms is None else now_ms  # one reading per transaction
+        closed = fsm.transition(position, fsm.ExitFilled(), ts)
         try:
             pnl = await self.realized_pnl_quote(position, filters, exit_exchange_order_ids)
         except (UnpricedCommissionError, ExchangeError, StorageError, DomainError) as exc:
@@ -68,7 +77,7 @@ class RiskSettlementService:
             )
             await self._coordinator.halt(code, f"{position.symbol}: {exc}")
             return closed
-        await self._repo.update_position_with_settlement(closed, position.version, pnl, now_ms)
+        await self._repo.update_position_with_settlement(closed, position.version, pnl, ts)
         return closed
 
     async def realized_pnl_quote(

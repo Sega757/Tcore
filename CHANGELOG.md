@@ -45,7 +45,9 @@ arithmetic, write-ahead intents, WAL schema and the `FINAL_STATUSES` set (includ
   `0.2.2` (pyproject + badge); `SECURITY.md` states dependency ranges honestly instead of "pinned";
   removed dangling `ADR-0` references; README runbook: added `RISK_SETTLEMENT_UNAVAILABLE`, honest
   operator-settlement wording (no CLI command yet — Track 5), `snapshot(quote_asset, now_wall_ms)`
-  signature; benchmark numbers re-synced across README/CHANGELOG/REPORT.
+  signature; benchmark numbers re-synced across README/CHANGELOG/REPORT (container, 3 × 500
+  iterations on the final tree: fsync p50 0.109–0.111 / p99 0.220–0.315 ms, hot path
+  p50 0.839–0.863 / p99 1.153–2.210 ms — gate (b) p99 ≤ 20 ms passes with margin).
 
 ## [0.2.1] — 2026-12-24 — audit implementation pass (09efbab base, 978c6bc9 reference)
 

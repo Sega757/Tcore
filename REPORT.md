@@ -86,7 +86,7 @@
 | `mypy --strict` | Success: no issues found in 45 source files |
 | `benchmark-s2` (3 × 500 итераций, финальное дерево, 2026-12-25) | fsync p50 0.109–0.111 / p95 0.131–0.144 / p99 0.220–0.315 / max ≤ 25.9 ms; hot path p50 0.839–0.863 / p95 0.971–1.056 / p99 1.153–2.210 / max ≤ 14.4 ms — гейт (b) p99 ≤ 20 ms пройден с запасом; hot path включает admission-gate и release |
 
-## Изменённые файлы (105 файлов, +2384/−842 относительно фактического HEAD `4fa4281`; точечный аудит v0.2.2 — 14 файлов, +505/−36)
+## Изменённые файлы (105 файлов, +2384/−842 относительно фактического HEAD `4fa4281`; точечный аудит v0.2.2 — 19 файлов всего (14 код+тесты: +505/−36; 5 доки/конфиг: +71/−19))
 
 - **Новые**: `src/tcore/application/risk_settlement.py`, `tests/application/test_risk_integration.py`,
   `tests/infrastructure/test_schema_indexes.py`, `.gitignore`.

@@ -22,7 +22,7 @@ from tcore.domain.errors import DomainError, StateIntegrityError
 from tcore.domain.model import PositionState
 from tcore.domain.reconcile import ReconcileAction
 from tests.application import chains
-from tests.application.fakes import Env, cid, fill, make_env, oco_ids, persist_chain, run
+from tests.application.fakes import Env, cid, fill, make_env, oco_ids, persist_chain, record, run
 
 SIG = "sig-1"
 ENTRY = cid(SIG, ids.Leg.ENTRY)
@@ -346,6 +346,17 @@ def ledger_status(db: Path, position_id: str) -> str:
         c.close()
 
 
+def ledger_row(db: Path, position_id: str) -> tuple[str, Decimal | None]:
+    c = sqlite3.connect(db)
+    try:
+        row = c.execute(
+            "SELECT status, realized_pnl_quote FROM account_risk_reservation WHERE position_id = ?", (position_id,)
+        ).fetchone()
+        return str(row[0]), Decimal(row[1]) if row[1] is not None else None
+    finally:
+        c.close()
+
+
 def test_abandon_entry_releases_reservation_and_risk_reconcile_is_clean(tmp_path: Path) -> None:
     async def body() -> None:
         env = await make_env(tmp_path)
@@ -481,6 +492,91 @@ def test_non_halting_exchange_error_halts_reconcile_failed_exchange(tmp_path: Pa
         env.exchange.script["get_open_order_ids"] = [ExchangeApiError(-1021, "timestamp", 400)]
         assert await reconcile(env) is RuntimeStatus.HALTED_NEEDS_RECONCILE
         assert env.coordinator.halt_reason == "RECONCILE_FAILED_EXCHANGE"
+        await env.repo.close()
+
+    run(body())
+
+
+# ---- MARK_CLOSED: pending EMERGENCY attempts are resolved before pricing (crash-resume) ----
+
+
+def test_mark_closed_resolves_pending_emergency_attempt_and_settles_full_pnl(tmp_path: Path) -> None:
+    async def body() -> None:
+        env = await make_env(tmp_path)
+        pos = await persist_chain(env, chains.emergency(SIG))
+        e0, e1 = cid(SIG, ids.Leg.EMERGENCY, 0), cid(SIG, ids.Leg.EMERGENCY, 1)
+        # attempt 0 journaled a partial 0.004 sell; attempt 1 crashed as INTENT before its
+        # result was journaled, but the sell landed and executed 0.006 on the exchange
+        await record(env, pos, e0, ids.Leg.EMERGENCY, 0, OrderStatus.FILLED, "0.004", "9000")
+        await record(env, pos, e1, ids.Leg.EMERGENCY, 1, OrderStatus.INTENT)
+        env.exchange.fills_by_id["9000"] = (fill("0.004", "58000"),)
+        env.exchange.orders[e1] = OrderResult(e1, "9001", OrderStatus.FILLED, Decimal("0.006"))
+        env.exchange.fills_by_id["9001"] = (fill("0.006", "58000"),)
+        assert await reconcile(env) is RuntimeStatus.RUNNING
+        j = await env.journal(pos)
+        assert (j[e1].status, j[e1].exchange_order_id, j[e1].executed_qty) == (
+            OrderStatus.FILLED,
+            "9001",
+            Decimal("0.006"),
+        )
+        closed = await env.repo.get_position(pos.position_id)
+        assert closed is not None and closed.state is PositionState.CLOSED
+        status, pnl = await asyncio.to_thread(ledger_row, env.db_path, pos.position_id)
+        # BOTH attempts priced: 0.004*58000 + 0.006*58000 - 0.01*60000 = -20 exact (pricing
+        # attempt 0 alone would book the fake -368 loss of a partial exit)
+        assert (status, pnl) == ("SETTLED", Decimal("-20"))
+        assert env.coordinator.halt_reason is None
+        await env.repo.close()
+
+    run(body())
+
+
+def test_mark_closed_intent_only_attempt_resolves_without_false_halt(tmp_path: Path) -> None:
+    async def body() -> None:
+        env = await make_env(tmp_path)
+        pos = await persist_chain(env, chains.emergency(SIG))
+        e0 = cid(SIG, ids.Leg.EMERGENCY, 0)
+        # crash between the INTENT commit and journal_result: the market sell landed and
+        # filled 100% on the exchange, but the journal shows nothing but INTENT
+        await record(env, pos, e0, ids.Leg.EMERGENCY, 0, OrderStatus.INTENT)
+        env.exchange.orders[e0] = OrderResult(e0, "9000", OrderStatus.FILLED, Decimal("0.01"))
+        env.exchange.fills_by_id["9000"] = (fill("0.01", "58000"),)
+        assert await reconcile(env) is RuntimeStatus.RUNNING
+        j = await env.journal(pos)
+        assert (j[e0].status, j[e0].exchange_order_id, j[e0].executed_qty) == (
+            OrderStatus.FILLED,
+            "9000",
+            Decimal("0.01"),
+        )
+        assert (await env.repo.get_position(pos.position_id)).state is PositionState.CLOSED
+        status, pnl = await asyncio.to_thread(ledger_row, env.db_path, pos.position_id)
+        assert (status, pnl) == ("SETTLED", Decimal("-20"))
+        # the resolution by cid happened: no false RISK_SETTLEMENT_UNAVAILABLE halt
+        assert env.coordinator.halt_reason is None
+        await env.repo.close()
+
+    run(body())
+
+
+def test_mark_closed_unresolved_emergency_attempt_fails_closed(tmp_path: Path) -> None:
+    async def body() -> None:
+        env = await make_env(tmp_path)
+        pos = await persist_chain(env, chains.emergency(SIG))
+        e0, e1 = cid(SIG, ids.Leg.EMERGENCY, 0), cid(SIG, ids.Leg.EMERGENCY, 1)
+        # attempt 0 executed 0.004; attempt 1 is UNKNOWN and the exchange still reports it
+        # ACKED: the true sold total is unknown, so pricing from attempt 0 alone is forbidden
+        await record(env, pos, e0, ids.Leg.EMERGENCY, 0, OrderStatus.FILLED, "0.004", "9000")
+        await record(env, pos, e1, ids.Leg.EMERGENCY, 1, OrderStatus.UNKNOWN)
+        env.exchange.fills_by_id["9000"] = (fill("0.004", "58000"),)
+        env.exchange.orders[e1] = OrderResult(e1, "9001", OrderStatus.ACKED, Decimal(0))
+        assert await reconcile(env) is RuntimeStatus.HALTED_NEEDS_RECONCILE
+        assert env.coordinator.halt_reason == "RISK_SETTLEMENT_UNAVAILABLE"
+        closed = await env.repo.get_position(pos.position_id)
+        assert closed is not None and closed.state is PositionState.CLOSED  # state integrity first
+        status, _pnl = await asyncio.to_thread(ledger_row, env.db_path, pos.position_id)
+        assert status == "OPEN"  # not a partial SETTLED: reservation left for the operator
+        j = await env.journal(pos)
+        assert j[e1].status is OrderStatus.UNKNOWN  # the ACKED probe was never journaled as final
         await env.repo.close()
 
     run(body())

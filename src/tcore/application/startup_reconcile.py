@@ -14,7 +14,7 @@ from contextlib import suppress
 from decimal import Decimal
 
 from tcore.application.coordinator import EngineCoordinator, RuntimeStatus
-from tcore.application.emergency_close import EmergencyCloseUseCase
+from tcore.application.emergency_close import PENDING_STATUSES, EmergencyCloseUseCase
 from tcore.application.errors import ExchangeError, OrderNotFoundError, StorageError
 from tcore.application.orders import (
     FINAL_STATUSES,
@@ -25,6 +25,7 @@ from tcore.application.orders import (
     journal_result,
     journal_status,
     load_fills,
+    resolve_order,
 )
 from tcore.application.ports import (
     AuditSource,
@@ -194,8 +195,12 @@ class StartupReconcileUseCase:
                 # CLOSED + realized daily P&L in one transaction (RiskSettlementService).
                 # Without real exit fills it closes and halts fail-closed, leaving the
                 # reservation OPEN for the operator - never an unpriced silent P&L.
+                # now_ms is pinned so the OCO list-row journal and the settlement share one
+                # wall-clock reading (UTC midnight must not split them mid-transaction).
                 exit_ids = await self._exit_exchange_order_ids(position, now_ms)
-                await self._settlement.close_with_settlement(position, exit_exchange_order_ids=exit_ids, filters=filters)
+                await self._settlement.close_with_settlement(
+                    position, exit_exchange_order_ids=exit_ids, filters=filters, now_ms=now_ms
+                )
                 return
             nxt = fsm.transition(position, decision.event, now_ms)
             if nxt.state in (PositionState.ABANDONED, PositionState.DUST):
@@ -234,11 +239,32 @@ class StartupReconcileUseCase:
     async def _exit_exchange_order_ids(self, position: Position, now_ms: int) -> tuple[str, ...]:
         """Real exit order ids for the settlement of a MARK_CLOSED position.
 
-        EMERGENCY journal rows first (a crash after emergency market sells), then the
-        OCO legs of the latest protection attempt: the FILLED leg is resolved by cid
-        and journaled onto the OCO list row (same as sync_protected). An empty result
-        makes RiskSettlementService halt fail-closed (RISK_SETTLEMENT_UNAVAILABLE).
+        EMERGENCY journal rows first: a crash between the INTENT commit of an emergency
+        attempt and its journal_result leaves rows in PENDING_STATUSES (INTENT/UNKNOWN/ACKED)
+        whose executions the journal does not yet show. Each such row is resolved by cid and
+        journaled; an attempt that stays unresolved (still ACKED/UNKNOWN on the exchange)
+        fails closed with () - pricing P&L from a subset of attempts would book a fake loss,
+        and the OCO legs cannot cover an EMERGENCY_EXIT. Then the executed EMERGENCY rows;
+        only if none of them executed, the OCO legs of the latest protection attempt (the
+        FILLED leg is resolved by cid and journaled onto the list row, same as sync_protected).
+        An empty result makes RiskSettlementService halt fail-closed
+        (RISK_SETTLEMENT_UNAVAILABLE).
         """
+        rows = await self._repo.get_orders_for_position(position.position_id)
+        unresolved = False
+        for e in (r for r in rows if r.leg is ids.Leg.EMERGENCY and r.status in PENDING_STATUSES):
+            result, _ = await resolve_order(self._exchange, self._clock, position.symbol, e.client_order_id)
+            if result.status in FINAL_STATUSES:
+                await journal_result(self._repo, self._clock, result)
+            elif result.status is OrderStatus.NOT_FOUND:
+                # the attempt never landed: journal it so the next startup skips it
+                await journal_status(self._repo, self._clock, e.client_order_id, OrderStatus.NOT_FOUND)
+            else:
+                unresolved = True  # fail closed, do not fall through to the OCO legs
+                break
+        if unresolved:
+            return ()
+        # re-read: the pending rows resolved above now carry their exchange results
         rows = await self._repo.get_orders_for_position(position.position_id)
         emergency = tuple(
             dict.fromkeys(
