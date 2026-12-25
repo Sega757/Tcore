@@ -4,6 +4,7 @@ No ambient clock reads. The caller injects both readings and MUST obtain them
 from the same monotonic clock domain. A backwards reading is rejected rather
 than clamped: silently clamping would hide a clock-domain wiring defect.
 """
+
 from __future__ import annotations
 
 _MS_PER_DAY = 86_400_000

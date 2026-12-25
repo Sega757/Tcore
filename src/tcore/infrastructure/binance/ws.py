@@ -89,7 +89,7 @@ class BookTickerStream:
                     data = json.loads(msg.data, parse_float=Decimal)
                 except json.JSONDecodeError as exc:
                     raise ExchangeProtocolError(f"bookTicker: invalid JSON: {exc.msg}") from exc
-                tick = mapping.parse_book_ticker(data, self._symbol, self._clock.now_ms())
+                tick = mapping.parse_book_ticker(data, self._symbol, self._clock.monotonic_ms())
                 if self.last_update_id is not None and tick.update_id <= self.last_update_id:
                     continue  # stale or duplicate update
                 self.last_update_id = tick.update_id

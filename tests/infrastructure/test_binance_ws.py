@@ -27,6 +27,10 @@ class StepClock:
         self.t += 10
         return self.t
 
+    def monotonic_ms(self) -> int:
+        self.t += 10
+        return self.t
+
 
 def msg(u: int, bid: str = "60000.00", ask: str = "60000.01", symbol: str = "BTCUSDT") -> str:
     return json.dumps({"u": u, "s": symbol, "b": bid, "B": "1.5", "a": ask, "A": "2.0"})
@@ -64,8 +68,8 @@ def test_ticks_parsed_as_decimal_with_local_receive_time() -> None:
     ticks = collect(FakeBinance(ws_messages=[msg(1), msg(2, bid="60001.10")]), 2)
     assert ticks[0].bid == Decimal("60000.00") and isinstance(ticks[0].ask, Decimal)
     assert ticks[1].bid == Decimal("60001.10")
-    assert ticks[1].received_at_ms > ticks[0].received_at_ms
-    assert ticks[0].age_ms(ticks[0].received_at_ms + 250) == 250
+    assert ticks[1].received_monotonic_ms > ticks[0].received_monotonic_ms
+    assert ticks[0].age_ms(ticks[0].received_monotonic_ms + 250) == 250
 
 
 def test_url_is_lowercase_symbol_stream() -> None:

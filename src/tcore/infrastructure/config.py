@@ -15,6 +15,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, SecretStr, ValidationError, field_validator, model_validator
 
+from tcore.application.account_risk import RiskLimits, parse_account_risk_limits
 from tcore.infrastructure.bounds import ParamBounds, ParamProposal
 
 ALLOWED_BASE_URLS = frozenset({"https://testnet.binance.vision"})
@@ -41,7 +42,7 @@ class ConfigError(Exception):
 
 
 class AppConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
 
     binance_base_url: str
     binance_api_key: SecretStr
@@ -52,6 +53,16 @@ class AppConfig(BaseModel):
     bounds: ParamBounds
     params: ParamProposal
     reserved_balances: dict[str, Decimal] = {}
+    # TCORE-AUD-1.1: account-level money limits. Required, no defaults: the operator
+    # must state them explicitly, envelopes are enforced by parse_account_risk_limits.
+    account_risk: RiskLimits
+
+    @field_validator("account_risk", mode="before")
+    @classmethod
+    def _account_risk(cls, v: Any) -> RiskLimits:
+        if isinstance(v, RiskLimits):
+            return v
+        return parse_account_risk_limits(v)
 
     @field_validator("binance_base_url")
     @classmethod
@@ -141,8 +152,10 @@ def load_config(environ: Mapping[str, str], params_path: Path) -> AppConfig:
         raise ConfigError(f"params file not found: {params_path}") from exc
     except json.JSONDecodeError as exc:
         raise ConfigError(f"params file is not valid JSON: {exc.msg} (line {exc.lineno})") from exc
-    if not isinstance(params_doc, dict) or set(params_doc) != {"bounds", "params"}:
-        raise ConfigError('params file must be an object with exactly "bounds" and "params"')
+    if not isinstance(params_doc, dict) or not {"bounds", "params"} <= set(params_doc):
+        raise ConfigError('params file must be an object with "bounds" and "params" (and optional "account_risk")')
+    if "account_risk" not in params_doc:
+        raise ConfigError('params file is missing the required "account_risk" block (max exposure / daily loss / positions)')
     try:
         return AppConfig.model_validate(
             {
@@ -155,6 +168,7 @@ def load_config(environ: Mapping[str, str], params_path: Path) -> AppConfig:
                 "bounds": params_doc["bounds"],
                 "params": params_doc["params"],
                 "reserved_balances": environ.get("TCORE_RESERVED_BALANCES", ""),
+                "account_risk": params_doc["account_risk"],
             }
         )
     except ValidationError as exc:

@@ -11,6 +11,15 @@ class StorageError(Exception):
         self.message = message
 
 
+class RiskSettlementError(StorageError):
+    """No OPEN risk reservation to settle/release for a terminal position (TCORE-AUD-1.1).
+
+    Fail-closed: a position closed without its P&L fixation or release must halt the
+    runtime and require operator reconciliation, never silently pass."""
+
+    code = "RISK_SETTLEMENT"
+
+
 class StorageConfigurationError(StorageError):
     """PRAGMA or schema state differs from what the system requires (fail-fast)."""
 
@@ -90,6 +99,17 @@ class ExchangeBanError(ExchangeError):
     """HTTP 418 (IP auto-ban) or 403 (WAF). Halt immediately."""
 
     code = "EXCHANGE_BAN"
+    halts = True
+
+
+class ExchangeGeoBlockedError(ExchangeError):
+    """HTTP 451 (Unavailable For Legal Reasons): the endpoint refuses this region.
+
+    Persistent configuration-level failure - retrying cannot succeed. Halt so the
+    operator can switch the deployment region/endpoint (runbook: EXCHANGE_GEOBLOCKED).
+    """
+
+    code = "EXCHANGE_GEOBLOCKED"
     halts = True
 
 

@@ -1,28 +1,32 @@
-# Security policy — hardening overlay
+# Security policy
 
-This overlay is intended only for the existing project’s documented **Testnet/paper-only** boundary. It does not authorise mainnet use, real-money operation, or removal of the upstream base-URL allowlist.
+## Supported scope
+
+Binance **Spot Testnet** only: the configuration layer refuses any other base URL. The system is
+not intended to hold production funds in its current stage.
 
 ## Reporting
 
-For vulnerabilities in the upstream project, follow the upstream repository’s current private reporting process. Do not publish credentials, API keys, secrets, account identifiers, database files, or unredacted logs in an issue.
+Do not open public issues for exploitable behavior. Contact the repository owner directly and
+include: commit hash, reproduction steps, and (if possible) a failing test. Response target: 72 h.
 
-## Threats addressed by this overlay
+## Hard rules enforced in code
 
-- Wall-clock steps masking elapsed tick age or rate-limit pauses.
-- Duplicate process instances sharing one SQLite database.
-- Unobserved request-weight or order-count pressure.
-- Account-risk reservations left behind or incorrectly released during crashes.
-- Missing execution-time commission valuation in quote-currency P&L.
-- Misclassification of exchange restriction responses and startup reconcile failures.
+- Secrets live in environment variables or `.env` files (0600 recommended); they are never logged
+  and never persisted into SQLite, audit rows or order journals.
+- API keys are validated against `^[A-Za-z0-9]{16,128}$` and sent only in the `X-MBX-APIKEY`
+  header; request signatures are HMAC-SHA256 over the exact query string.
+- The single-instance lock (`<db>.lock`, flock, mode 0600) prevents two trading processes from
+  double-spending the same account; the lock file is never unlinked while held.
+- `decision_audit_log` is append-only (SQL triggers abort UPDATE/DELETE).
+- Dangerous operator commands (`reconcile --resolve --force`) write an OPERATOR audit row carrying
+  the evidence they checked.
+- Dependencies are declared as bounded ranges in `pyproject.toml` (no lock file yet): reproducible
+  builds require a lock (Track 5). Run `pip-audit` before releases.
 
-## Residual risks
+## Threat model notes
 
-- Account-risk integration is blocked until all close paths settle exactly once and recover across crash windows.
-- Rate budgeting is advisory and partial; it does not model every exchange limit or activity outside this process.
-- `flock` is POSIX/local-host coordination, not a distributed lock.
-- Venue order semantics that require contract verification remain unverified and unchanged.
-- No full upstream integration, VDS benchmark, or Testnet smoke run was performed for this archive.
-
-## Required safeguards
-
-Preserve the upstream Testnet-only endpoint restriction. Never put credentials in source, fixtures, logs, or this archive. Keep local DB/WAL/lock files private to the service account. Avoid running two processes against the same DB. Treat any unknown exchange result or unreconciled position state as unresolved; do not blind-retry a mutating request.
+- A compromised host defeats all in-process guarantees; move the DB off shared/NFS volumes.
+- The Control Plane (dashboard/Telegram/AI advisor) is not built yet: when it arrives it must be a
+  separate process with read/suggest tokens, no direct DB writes, and no ability to modify hard
+  envelopes or reserved balances (R&D Track 6).

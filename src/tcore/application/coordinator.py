@@ -5,13 +5,21 @@ HALTED is terminal for the process: leaving it requires operator resolution and 
 
 Entries are allowed only in RUNNING with no degrade reason. Degrade reasons:
 - UNKNOWN_ORDERS   : at least one order_journal row in UNKNOWN (checked live from storage)
-- RATE_LIMIT       : until now >= rate_limited_until_ms (from 429 Retry-After)
-- STALE:<SYMBOL>   : last tick for symbol older than max_tick_age_ms
+- RATE_LIMIT       : until now >= rate_limited_until (monotonic ms, from 429 Retry-After),
+                     or while the observed rate budget says degrade (TCORE-AUD-1.2)
+- STALE:<SYMBOL>   : last tick for symbol older than max_tick_age_ms (monotonic domain)
+- FEED:<SYMBOL>    : market-data stream for symbol is down (reconnect with backoff)
+- SHUTDOWN         : entries blocked for a graceful stop
+
+Raw reasons are runtime labels, not audit codes: symbols contain digits/dashes and
+":" is not allowed in an AuditRecord reject_code. normalize_reject_code maps any
+reason to a valid code before it lands in decision_audit_log.
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
 from enum import Enum
 
 from tcore.application.errors import (
@@ -19,13 +27,45 @@ from tcore.application.errors import (
     ExchangeError,
     RateLimitExceededError,
 )
-from tcore.application.ports import AlertPort, AlertSeverity, ClockPort, ExchangePort, OrderStatus, StateRepositoryPort
+from tcore.application.ports import (
+    AlertPort,
+    AlertSeverity,
+    ClockPort,
+    ExchangePort,
+    OrderStatus,
+    RateBudgetPort,
+    StateRepositoryPort,
+)
 from tcore.domain.errors import StateIntegrityError
 
 DEFAULT_RATE_LIMIT_PAUSE_MS = 60_000
 REASON_UNKNOWN_ORDERS = "UNKNOWN_ORDERS"
 REASON_RATE_LIMIT = "RATE_LIMIT"
 REASON_SHUTDOWN = "SHUTDOWN"
+
+_REJECT_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+_SANITISE_RE = re.compile(r"[^A-Z0-9_]+")
+
+
+def normalize_reject_code(reason: str | None) -> str:
+    """Map a raw degrade reason to an audit reject_code matching ^[A-Z][A-Z0-9_]{1,63}$.
+
+    STALE:<SYM> -> STALE_TICK and FEED:<SYM> -> FEED_UNAVAILABLE (both carry a symbol
+    with digits/dashes and a colon, which AuditRecord rejects). Any other value is
+    uppercased, sanitized and length-capped; if nothing valid remains the generic
+    ENTRIES_BLOCKED is used. A signal arriving during a degrade therefore never
+    raises InvariantViolationError -> UNEXPECTED_ERROR halt.
+    """
+    if not reason:
+        return "ENTRIES_BLOCKED"
+    if reason.startswith("STALE:"):
+        return "STALE_TICK"
+    if reason.startswith("FEED:"):
+        return "FEED_UNAVAILABLE"
+    candidate = _SANITISE_RE.sub("_", reason.upper()).strip("_")[:64]
+    if _REJECT_CODE_RE.fullmatch(candidate):
+        return candidate
+    return "ENTRIES_BLOCKED"
 
 
 class RuntimeStatus(str, Enum):
@@ -37,14 +77,21 @@ class RuntimeStatus(str, Enum):
 
 
 class EngineCoordinator:
-    def __init__(self, repo: StateRepositoryPort, clock: ClockPort, alerts: AlertPort) -> None:
+    def __init__(
+        self,
+        repo: StateRepositoryPort,
+        clock: ClockPort,
+        alerts: AlertPort,
+        rate_budget: RateBudgetPort | None = None,
+    ) -> None:
         self._repo = repo
         self._clock = clock
         self._alerts = alerts
+        self._rate_budget = rate_budget
         self._status = RuntimeStatus.STARTING
         self._reasons: set[str] = set()
         self._locks: dict[str, asyncio.Lock] = {}
-        self._rate_limited_until_ms = 0
+        self._rate_limited_until_monotonic_ms = 0
         self.halt_reason: str | None = None
 
     # ---- state ------------------------------------------------------------------------------
@@ -99,8 +146,9 @@ class EngineCoordinator:
         self._recompute()
 
     def note_rate_limit(self, retry_after_ms: int | None) -> None:
+        """429 Retry-After: pause deadlines live in the monotonic domain (TCORE-AUD-1.12)."""
         pause = retry_after_ms if retry_after_ms is not None else DEFAULT_RATE_LIMIT_PAUSE_MS
-        self._rate_limited_until_ms = max(self._rate_limited_until_ms, self._clock.now_ms() + pause)
+        self._rate_limited_until_monotonic_ms = max(self._rate_limited_until_monotonic_ms, self._clock.monotonic_ms() + pause)
         self.add_reason(REASON_RATE_LIMIT)
 
     def _recompute(self) -> None:
@@ -108,8 +156,13 @@ class EngineCoordinator:
             self._status = RuntimeStatus.DEGRADED_NO_ENTRIES if self._reasons else RuntimeStatus.RUNNING
 
     async def refresh(self) -> None:
-        """Re-evaluate time- and storage-based degrade reasons."""
-        if REASON_RATE_LIMIT in self._reasons and self._clock.now_ms() >= self._rate_limited_until_ms:
+        """Re-evaluate time-, budget- and storage-based degrade reasons."""
+        now_mono = self._clock.monotonic_ms()
+        paused = now_mono < self._rate_limited_until_monotonic_ms
+        budget_degraded = self._rate_budget is not None and self._rate_budget.should_degrade(now_mono)
+        if paused or budget_degraded:
+            self._reasons.add(REASON_RATE_LIMIT)
+        else:
             self._reasons.discard(REASON_RATE_LIMIT)
         if await self._repo.count_orders_with_status(OrderStatus.UNKNOWN) > 0:
             self._reasons.add(REASON_UNKNOWN_ORDERS)

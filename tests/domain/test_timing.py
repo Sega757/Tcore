@@ -1,4 +1,5 @@
 """Risk covered: a wall-clock step must never mask tick staleness."""
+
 import pytest
 
 from tcore.domain.timing import age_ms, is_stale, utc_day_start_ms

@@ -342,7 +342,16 @@ class SimExchange:
             )
         if wanted and not out:
             raise SimError(400, -1121, "Invalid symbol.")
-        return {"symbols": out}
+        # rateLimits mirror the documented Binance Spot defaults; the runner refuses
+        # to trade when its proactive budget cannot be built (TCORE-AUD-1.2).
+        return {
+            "symbols": out,
+            "rateLimits": [
+                {"rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 6000},
+                {"rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 50},
+                {"rateLimitType": "ORDERS", "interval": "DAY", "intervalNum": 1, "limit": 160000},
+            ],
+        }
 
     def _ticker_price(self, _: web.Request, params: dict[str, str]) -> dict[str, Any]:
         s = self._symbol(params)

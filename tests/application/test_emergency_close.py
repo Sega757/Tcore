@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from decimal import Decimal
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from tcore.domain import ids
 from tcore.domain.errors import InvariantViolationError
 from tcore.domain.model import PositionState
 from tests.application import chains
-from tests.application.fakes import FILTERS, Env, Landed, cid, make_env, persist_chain, record, run
+from tests.application.fakes import FILTERS, Env, Landed, cid, fill, make_env, persist_chain, record, run
 
 SIG = "sig-1"
 E0, E1, E2 = (cid(SIG, ids.Leg.EMERGENCY, a) for a in range(3))
@@ -180,6 +181,69 @@ def test_requires_emergency_state(tmp_path: Path) -> None:
         pos = await persist_chain(env, chains.protected(SIG))
         with pytest.raises(InvariantViolationError):
             await env.emergency.run(pos, FILTERS)
+        await env.repo.close()
+
+    run(body())
+
+
+# ---- settlement must use only really executed attempts ------------------------------
+
+
+async def ledger_status(env: Env, position_id: str) -> str:
+    def read() -> str:
+        import sqlite3
+
+        c = sqlite3.connect(env.db_path)
+        try:
+            return str(
+                c.execute("SELECT status FROM account_risk_reservation WHERE position_id = ?", (position_id,)).fetchone()[0]
+            )
+        finally:
+            c.close()
+
+    return await asyncio.to_thread(read)
+
+
+def test_canceled_first_attempt_does_not_break_settlement(tmp_path: Path) -> None:
+    """A canceled/expired attempt (exchange id, executed 0) must not cause a false
+    RISK_SETTLEMENT_UNAVAILABLE: only really executed orders enter the settlement."""
+
+    async def body() -> None:
+        env, pos = await _setup(tmp_path)
+        await record(env, pos, E0, ids.Leg.EMERGENCY, 0, OrderStatus.CANCELED, "0", "9000")
+        env.exchange.script["place_market_sell"] = [sold(E1, "0.01", OrderStatus.FILLED, "9001")]
+        out = await env.emergency.run(pos, FILTERS)
+        assert out.state is PositionState.CLOSED
+        assert env.coordinator.halt_reason is None
+        assert env.coordinator.status is RuntimeStatus.RUNNING
+        assert env.exchange.args("place_market_sell") == [("BTCUSDT", E1, Decimal("0.01"))]
+        j = await env.journal(pos)
+        assert j[E1].status is OrderStatus.FILLED and j[E1].executed_qty == Decimal("0.01")
+        assert await ledger_status(env, pos.position_id) == "SETTLED"
+        await env.repo.close()
+
+    run(body())
+
+
+def test_stuck_unknown_row_does_not_double_count(tmp_path: Path) -> None:
+    """A stuck UNKNOWN row with a stale journaled executed_qty is resolved with the
+    exchange's CUMULATIVE value, which REPLACES the dict entry: sold never doubles."""
+
+    async def body() -> None:
+        env, pos = await _setup(tmp_path)
+        await record(env, pos, E0, ids.Leg.EMERGENCY, 0, OrderStatus.UNKNOWN, "0.004", "9000")
+        env.exchange.orders[E0] = sold(E0, "0.004", OrderStatus.FILLED, "9000")  # cumulative from exchange
+        env.exchange.fills_by_id["9000"] = (fill("0.004", "59000"),)
+        env.exchange.script["place_market_sell"] = [sold(E1, "0.006", OrderStatus.FILLED, "9001")]
+        env.exchange.fills_by_id["9001"] = (fill("0.006", "59000"),)
+        out = await env.emergency.run(pos, FILTERS)
+        assert out.state is PositionState.CLOSED
+        assert env.coordinator.halt_reason is None
+        # the market sell covered only the remainder 0.01 - 0.004 (no double count of 0.004)
+        assert env.exchange.args("place_market_sell") == [("BTCUSDT", E1, Decimal("0.006"))]
+        j = await env.journal(pos)
+        assert j[E0].executed_qty == Decimal("0.004") and j[E1].executed_qty == Decimal("0.006")
+        assert await ledger_status(env, pos.position_id) == "SETTLED"
         await env.repo.close()
 
     run(body())

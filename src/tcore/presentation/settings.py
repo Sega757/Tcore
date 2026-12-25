@@ -9,6 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from tcore.application.account_risk import RiskLimits
 from tcore.infrastructure.bounds import ParamBounds, ParamProposal
 from tcore.infrastructure.config import AppConfig, ConfigError, load_config
 
@@ -36,6 +37,7 @@ class RuntimeSettings:
     breakout_window: int = 20
     breakout_bps: Decimal = Decimal("5")
     reserved_balances: dict[str, Decimal] = field(default_factory=dict)
+    account_risk: RiskLimits | None = None
 
     def __post_init__(self) -> None:
         if self.sync_interval_ms < 50 or self.reconnect_base_ms < 1 or self.reconnect_max_ms < self.reconnect_base_ms:
@@ -44,6 +46,12 @@ class RuntimeSettings:
             raise ValueError("timeouts must be positive")
         if not self.symbols:
             raise ValueError("at least one symbol required")
+
+    def risk_limits_or_fail(self) -> RiskLimits:
+        """Account-risk limits are mandatory for the trading runtime (fail-closed)."""
+        if self.account_risk is None:
+            raise ValueError("runtime settings carry no account_risk limits")
+        return self.account_risk
 
     @classmethod
     def from_config(cls, cfg: AppConfig, **overrides: Any) -> RuntimeSettings:
@@ -61,6 +69,7 @@ class RuntimeSettings:
             bounds=cfg.bounds,
             params=cfg.params,
             reserved_balances=dict(cfg.reserved_balances),
+            account_risk=cfg.account_risk,
         )
         return replace(base, **overrides) if overrides else base
 

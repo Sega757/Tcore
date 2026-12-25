@@ -36,7 +36,12 @@ EXCHANGE_INFO: dict[str, Any] = {
                 {"filterType": "NOTIONAL", "minNotional": "5.00", "applyMinToMarket": True},
             ],
         }
-    ]
+    ],
+    "rateLimits": [
+        {"rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 6000},
+        {"rateLimitType": "ORDERS", "interval": "SECOND", "intervalNum": 10, "limit": 50},
+        {"rateLimitType": "ORDERS", "interval": "DAY", "intervalNum": 1, "limit": 160000},
+    ],
 }
 
 
@@ -128,6 +133,7 @@ class FakeBinance:
             "ts_1021": lambda: self.err(400, -1021, "Timestamp for this request is outside of the recvWindow."),
             "auth_2015": lambda: self.err(401, -2015, "Invalid API-key, IP, or permissions for action."),
             "waf_403": lambda: web.Response(status=403, text="Forbidden"),
+            "geo_451": lambda: web.Response(status=451, text="Unavailable For Legal Reasons"),
             "garbage": lambda: web.Response(status=200, text="not json"),
         }
         if mode in simple:

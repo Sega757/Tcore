@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -23,6 +23,7 @@ from tcore.application.errors import (
     OptimisticLockError,
     OrderNotFoundError,
     PositionNotFoundError,
+    RiskSettlementError,
     StorageConfigurationError,
     StorageError,
 )
@@ -33,10 +34,12 @@ from tcore.application.ports import (
     OrderJournalEntry,
     OrderStatus,
     OrderStatusUpdate,
+    RiskReservation,
 )
 from tcore.domain import ids
 from tcore.domain.errors import DomainError, InvariantViolationError, StateCorruptionError
 from tcore.domain.model import Position, PositionState
+from tcore.domain.quantize import require_decimal
 
 T = TypeVar("T")
 
@@ -107,22 +110,58 @@ class SqliteStateRepository:
         await self._run(lambda: self._tx(lambda c: self._insert_position(c, position)))
 
     async def insert_position_with_intent(
-        self, position: Position, intent: OrderIntent, audit: AuditRecord | None = None
+        self,
+        position: Position,
+        intent: OrderIntent,
+        audit: AuditRecord | None = None,
+        risk: RiskReservation | None = None,
     ) -> int | None:
-        """Atomic, one fsync: new PENDING_BUY row + ENTRY write-ahead intent (+ the decision audit row).
+        """Atomic, one fsync: new PENDING_BUY row + ENTRY write-ahead intent (+ decision audit)
+        + the account-risk reservation (TCORE-AUD-1.1). The reservation is never a separate
+        transaction: a crash cannot leave a reservation without a position or vice versa.
 
         Returns the audit row id when an audit record is given.
         """
         self._require_sealed(position)
         if intent.position_id != position.position_id:
             raise InvariantViolationError("intent belongs to another position")
+        if risk is not None and risk.position_id != position.position_id:
+            raise InvariantViolationError("risk reservation belongs to another position")
 
         def work(c: sqlite3.Connection) -> int | None:
             self._insert_position(c, position)
             self._insert_intent(c, intent)
+            if risk is not None:
+                self._insert_reservation(c, risk)
             return None if audit is None else self._insert_audit(c, audit)
 
         return await self._run(lambda: self._tx(work))
+
+    async def update_position_with_settlement(
+        self, position: Position, expected_version: int, realized_pnl_quote: Decimal, now_ms: int
+    ) -> None:
+        """Atomic: FSM step to a terminal state + fixation of realized daily P&L (TCORE-AUD-1.1).
+
+        A crash between the position close and the ledger write is impossible by construction.
+        """
+        self._require_next_version(position, expected_version)
+        require_decimal("realized_pnl_quote", realized_pnl_quote)
+
+        def work(c: sqlite3.Connection) -> None:
+            self._update_position(c, position, expected_version)
+            self._settle_reservation(c, position.position_id, realized_pnl_quote, now_ms)
+
+        await self._run(lambda: self._tx(work))
+
+    async def update_position_with_release(self, position: Position, expected_version: int, now_ms: int) -> None:
+        """Atomic: FSM step to a terminal state + release of the risk reservation."""
+        self._require_next_version(position, expected_version)
+
+        def work(c: sqlite3.Connection) -> None:
+            self._update_position(c, position, expected_version)
+            self._release_reservation(c, position.position_id, now_ms)
+
+        await self._run(lambda: self._tx(work))
 
     async def count_orders_with_status(self, status: OrderStatus) -> int:
         def read() -> int:
@@ -273,6 +312,24 @@ class SqliteStateRepository:
             raise StorageError("audit insert returned no row id")
         return row_id
 
+    # ---- generic parameterized access (risk ledger, operator tooling) -------------
+
+    async def execute_read(self, sql: str, params: Sequence[object] = ()) -> tuple[tuple[object, ...], ...]:
+        """Run a read-only statement on the storage thread; rows as plain tuples."""
+
+        def read() -> tuple[tuple[object, ...], ...]:
+            return tuple(tuple(row) for row in self._c().execute(sql, tuple(params)).fetchall())
+
+        return await self._run(read)
+
+    async def execute_write(self, sql: str, params: Sequence[object] = ()) -> int:
+        """Run one statement inside BEGIN IMMEDIATE ... COMMIT; returns affected rowcount."""
+
+        def write() -> int:
+            return self._tx(lambda c: c.execute(sql, tuple(params)).rowcount)
+
+        return await self._run(write)
+
     # ---- internals (executor thread only) ---------------------------------------
 
     async def _run(self, fn: Callable[[], T]) -> T:
@@ -417,6 +474,34 @@ class SqliteStateRepository:
                 i.created_at_ms,
             ),
         )
+
+    @staticmethod
+    def _insert_reservation(c: sqlite3.Connection, r: RiskReservation) -> None:
+        c.execute(
+            "INSERT INTO account_risk_reservation "
+            "(position_id, quote_asset, notional_quote, status, reserved_ts_ms) "
+            "VALUES (?, ?, ?, 'OPEN', ?)",
+            (r.position_id, r.quote_asset, str(r.notional_quote), r.reserved_at_ms),
+        )
+
+    @staticmethod
+    def _settle_reservation(c: sqlite3.Connection, position_id: str, pnl: Decimal, now_ms: int) -> None:
+        cur = c.execute(
+            "UPDATE account_risk_reservation SET status = 'SETTLED', realized_pnl_quote = ?, closed_ts_ms = ? "
+            "WHERE position_id = ? AND status = 'OPEN'",
+            (str(pnl), now_ms, position_id),
+        )
+        if cur.rowcount == 0:
+            raise RiskSettlementError(f"no OPEN reservation for position {position_id}")
+
+    @staticmethod
+    def _release_reservation(c: sqlite3.Connection, position_id: str, now_ms: int) -> None:
+        cur = c.execute(
+            "UPDATE account_risk_reservation SET status = 'RELEASED', closed_ts_ms = ? WHERE position_id = ? AND status = 'OPEN'",
+            (now_ms, position_id),
+        )
+        if cur.rowcount == 0:
+            raise RiskSettlementError(f"no OPEN reservation for position {position_id}")
 
     @staticmethod
     def _row_to_position(row: sqlite3.Row) -> Position:

@@ -13,7 +13,8 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
-from tcore.application.coordinator import EngineCoordinator
+from tcore.application.account_risk import AccountRiskGate, ReservationRequest
+from tcore.application.coordinator import EngineCoordinator, normalize_reject_code
 from tcore.application.errors import (
     ActivePositionExistsError,
     DuplicatePositionError,
@@ -46,10 +47,12 @@ from tcore.application.ports import (
     OrderStatusUpdate,
     ParamGatePort,
     RiskParams,
+    RiskReservation,
     StateRepositoryPort,
 )
 from tcore.application.protection import ProtectionService
-from tcore.domain import fsm, ids
+from tcore.application.risk_settlement import RiskSettlementService
+from tcore.domain import fsm, ids, timing
 from tcore.domain.model import Position, PositionState, new_pending_position
 from tcore.domain.pricing import EntryOrder, entry_order
 from tcore.domain.quantize import SymbolFilters, average_fill_price, is_dust
@@ -72,6 +75,8 @@ class ProcessTickUseCase:
         default_params: RiskParams,
         filters: Mapping[str, SymbolFilters],
         protection: ProtectionService,
+        risk: AccountRiskGate,
+        settlement: RiskSettlementService,
     ) -> None:
         self._strategy_id = strategy_id
         self._repo = repo
@@ -83,12 +88,18 @@ class ProcessTickUseCase:
         self._params = default_params
         self._filters = dict(filters)
         self._protection = protection
+        self._risk = risk
+        self._settlement = settlement
         self._last_tick: dict[str, BookTick] = {}
 
     # ---- market data ---------------------------------------------------------------------
 
+    def _tick_age_ms(self, tick: BookTick) -> int:
+        """Age in the monotonic domain (TCORE-AUD-1.12): wall-clock steps cannot fake freshness."""
+        return tick.age_ms(self._clock.monotonic_ms())
+
     def _is_stale(self, tick: BookTick) -> bool:
-        return tick.age_ms(self._clock.now_ms()) > int(self._params.max_tick_age_ms)
+        return timing.is_stale(self._clock.monotonic_ms(), tick.received_monotonic_ms, int(self._params.max_tick_age_ms))
 
     async def on_tick(self, tick: BookTick) -> bool:
         """Store the tick and update the per-symbol staleness reason. Returns freshness."""
@@ -96,7 +107,7 @@ class ProcessTickUseCase:
         if self._is_stale(tick):
             if reason not in self._coordinator.degrade_reasons:
                 self._coordinator.add_reason(reason)
-                await self._audit_reject(tick.symbol, None, "STALE_TICK", {"age_ms": tick.age_ms(self._clock.now_ms())})
+                await self._audit_reject(tick.symbol, None, "STALE_TICK", {"age_ms": self._tick_age_ms(tick)})
             return False
         self._last_tick[tick.symbol] = tick
         self._coordinator.clear_reason(reason)
@@ -122,8 +133,10 @@ class ProcessTickUseCase:
             return None
         allowed, reason = await self._coordinator.entries_allowed()
         if not allowed:
-            code = "STALE_TICK" if reason and reason.startswith("STALE:") else (reason or "ENTRIES_BLOCKED")
-            await self._audit_reject(symbol, signal.signal_id, code, {})
+            # reasons are runtime labels (STALE:<SYM>, FEED:<SYM>, status values); the audit
+            # record requires ^[A-Z][A-Z0-9_]{1,63}$ - normalize or a WS outage during a
+            # signal turns into InvariantViolationError -> UNEXPECTED_ERROR halt
+            await self._audit_reject(symbol, signal.signal_id, normalize_reject_code(reason), {})
             return None
         try:
             params = self._gate.check(signal.raw_params) if signal.raw_params is not None else self._params
@@ -137,7 +150,11 @@ class ProcessTickUseCase:
         if is_dust(order.quantity, order.limit_price, filters):
             await self._audit_reject(symbol, signal.signal_id, "QTY_BELOW_MIN", {"quantity": str(order.quantity)})
             return None
-        position = new_pending_position(self._strategy_id, symbol, signal.signal_id, self._clock.now_ms())
+        # one wall-clock reading for the whole entry step: position row, intent, decision
+        # audit and the risk reservation commit as ONE transaction and must not straddle
+        # a UTC-midnight skew of the wall clock (single now_ms per transaction)
+        now_ms = self._clock.now_ms()
+        position = new_pending_position(self._strategy_id, symbol, signal.signal_id, now_ms)
         cid = ids.client_order_id(self._strategy_id, symbol, signal.signal_id, ids.Leg.ENTRY, 0)
         intent = OrderIntent(
             client_order_id=cid,
@@ -147,10 +164,10 @@ class ProcessTickUseCase:
             request_json=json.dumps(
                 {"type": "LIMIT", "timeInForce": "IOC", "quantity": str(order.quantity), "price": str(order.limit_price)}
             ),
-            created_at_ms=self._clock.now_ms(),
+            created_at_ms=now_ms,
         )
         decision = AuditRecord(
-            ts_ms=self._clock.now_ms(),
+            ts_ms=now_ms,
             source=AuditSource.STRATEGY,
             payload_json=json.dumps(
                 {
@@ -167,8 +184,41 @@ class ProcessTickUseCase:
             reject_code=None,
         )
         try:
-            # one fsync: PENDING_BUY + ENTRY INTENT + passed decision
-            await self._repo.insert_position_with_intent(position, intent, decision)
+            # account-risk admission under the gate lock; the reservation persists in the SAME
+            # transaction as the position + intent (TCORE-AUD-1.1, fail-closed)
+            request = ReservationRequest.for_now(
+                position_id=position.position_id,
+                symbol=symbol,
+                quote_asset=filters.quote_asset,
+                notional_quote=order.quantity * order.limit_price,
+                now_ms=now_ms,
+            )
+            async with self._risk.admission(request) as risk_decision:
+                if not risk_decision.allowed:
+                    await self._audit_reject(
+                        symbol,
+                        signal.signal_id,
+                        risk_decision.reject_code.value if risk_decision.reject_code else "RISK_REJECTED",
+                        {
+                            "notional_quote": str(request.notional_quote),
+                            "open_exposure_quote": str(risk_decision.open_exposure_quote),
+                            "realized_pnl_today_quote": str(risk_decision.realized_pnl_today_quote),
+                            "open_positions": risk_decision.open_positions,
+                        },
+                    )
+                    return None
+                # one fsync: PENDING_BUY + ENTRY INTENT + passed decision + OPEN reservation
+                await self._repo.insert_position_with_intent(
+                    position,
+                    intent,
+                    decision,
+                    risk=RiskReservation(
+                        position_id=position.position_id,
+                        quote_asset=filters.quote_asset,
+                        notional_quote=request.notional_quote,
+                        reserved_at_ms=now_ms,
+                    ),
+                )
         except (ActivePositionExistsError, DuplicatePositionError) as exc:
             await self._audit_reject(symbol, signal.signal_id, exc.code, {})
             return None
@@ -204,17 +254,22 @@ class ProcessTickUseCase:
         await journal_result(self._repo, self._clock, result)
         fills = await load_fills(self._exchange, position.symbol, result)
         resolved = fsm.transition(position, fsm.EntryResolved(fills, filters), self._clock.now_ms())
-        await self._repo.update_position(resolved, position.version)
         if resolved.state is PositionState.DUST:
+            # dust is unsellable residual (< minNotional): free the reserved exposure atomically
+            await self._repo.update_position_with_release(resolved, position.version, self._clock.now_ms())
             await self._alerts.alert(AlertSeverity.WARNING, "DUST_POSITION", f"{position.symbol}: net {resolved.net_qty}")
             return resolved
+        if resolved.state is PositionState.ABANDONED:
+            await self._repo.update_position_with_release(resolved, position.version, self._clock.now_ms())
+            return resolved
+        await self._repo.update_position(resolved, position.version)
         if resolved.state is not PositionState.FILLED:
             return resolved
         return await self._protection.protect(resolved, average_fill_price(fills), params, filters)
 
     async def _abandon(self, position: Position, reason: str) -> Position:
         abandoned = fsm.transition(position, fsm.EntryAbandoned(reason), self._clock.now_ms())
-        await self._repo.update_position(abandoned, position.version)
+        await self._repo.update_position_with_release(abandoned, position.version, self._clock.now_ms())
         return abandoned
 
     # ---- protected position sync ------------------------------------------------------------
@@ -235,9 +290,14 @@ class ProcessTickUseCase:
                     await self._repo.update_order_status(
                         OrderStatusUpdate(oco.list_id, OrderStatus.FILLED, None, leg.executed_qty, None, self._clock.now_ms())
                     )
-                    closed = fsm.transition(position, fsm.ExitFilled(), self._clock.now_ms())
-                    await self._repo.update_position(closed, position.version)
-                    return closed
+                    filters = self._filters.get(symbol)
+                    if filters is None:
+                        raise ExchangeError(f"{symbol}: no symbol filters for settlement")
+                    exit_ids = (leg.exchange_order_id,) if leg.exchange_order_id else ()
+                    # CLOSED + realized daily P&L in one tx; unresolvable P&L halts fail-closed
+                    return await self._settlement.close_with_settlement(
+                        position, exit_exchange_order_ids=exit_ids, filters=filters
+                    )
             missing = fsm.transition(position, fsm.ProtectionMissing(), self._clock.now_ms())
             await self._repo.update_position(missing, position.version)
             await self._coordinator.halt("PROTECTION_MISSING", f"{symbol}: OCO gone and no leg filled")

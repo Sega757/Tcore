@@ -17,6 +17,7 @@ from tcore.application.errors import (
     ClockDriftError,
     ExchangeAuthError,
     ExchangeBanError,
+    ExchangeGeoBlockedError,
     ExchangeProtocolError,
     ExchangeUnavailableError,
     OrderOutcomeUnknownError,
@@ -235,6 +236,7 @@ def test_open_orders_and_balance() -> None:
         ("ts_1021", ClockDriftError),
         ("auth_2015", ExchangeAuthError),
         ("waf_403", ExchangeBanError),
+        ("geo_451", ExchangeGeoBlockedError),
         ("garbage", ExchangeProtocolError),
     ],
 )
@@ -243,6 +245,15 @@ def test_order_error_mapping(mode: str, error: type[Exception]) -> None:
     with pytest.raises(error):
         scenario(fake, entry)
     assert sum(r.method == "POST" for r in fake.requests) == 1
+
+
+def test_geo_blocked_451_is_plain_text_without_json_code() -> None:
+    """TCORE-AUD-1.6: 451 bodies are typically text/HTML; no error code is parsed."""
+    fake = FakeBinance(order_mode="geo_451")
+    with pytest.raises(ExchangeGeoBlockedError) as exc:
+        scenario(fake, entry)
+    assert exc.value.code == "EXCHANGE_GEOBLOCKED"
+    assert exc.value.halts  # persistent configuration failure: retrying cannot succeed
 
 
 def test_timeout_on_order_is_unknown_not_retried() -> None:

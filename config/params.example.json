@@ -12,5 +12,10 @@
     "take_profit_pct": "3",
     "max_slippage_bps": "10",
     "max_tick_age_ms": "1000"
+  },
+  "account_risk": {
+    "max_account_exposure_quote": "200",
+    "max_daily_loss_quote": "50",
+    "max_open_positions": 5
   }
 }

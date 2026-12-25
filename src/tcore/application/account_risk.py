@@ -1,20 +1,30 @@
 """Account-level exposure and loss gate (TCORE-AUD-1.1).
 
-One shared asyncio lock serializes the check-and-reserve sequence inside one
-process. A POSIX single-instance lock is still required at the runtime boundary
-for cross-process safety. Reservations are durably written BEFORE the ENTRY
-intent, but in a separate transaction: a crash between them leaves an orphan
-reservation which startup reconciliation can safely release because no
-position row exists.
+Trust model (defense in depth):
+- one asyncio lock serializes admission inside the process;
+- a POSIX single-instance lock (SingleInstanceLock, TCORE-AUD-1.7) guarantees
+  at most one trading process per database, so the in-process lock is the only
+  serialization needed for check-then-reserve.
 
-Daily P&L is only as complete as its fee valuation and every terminal close
-path. Unknown third-asset commissions fail closed; callers must not silently
-book an incomplete daily-loss figure.
+Admission contract: `admission()` yields the decision under the gate lock; the
+caller MUST persist the reservation in the SAME SQLite transaction as the ENTRY
+intent (`insert_position_with_intent(..., risk=...)`) while still inside the
+context. The reservation is never a standalone transaction - a crash cannot
+leave an orphan reservation or an unreserved live position.
+
+Daily P&L fixation is atomic with every terminal FSM transition
+(update_position_with_settlement / update_position_with_release). Third-asset
+commissions without an execution-time quote valuation fail closed
+(UnpricedCommissionError -> the close stays recorded, the reservation stays
+OPEN, the runtime halts for operator review).
 """
+
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+import json
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from enum import Enum
@@ -22,7 +32,7 @@ from types import MappingProxyType
 from typing import Any, Protocol
 
 from tcore.domain.quantize import Fill
-from tcore.domain.timing import require_int_ms
+from tcore.domain.timing import require_int_ms, utc_day_start_ms
 
 _MS_PER_DAY = 86_400_000
 
@@ -83,6 +93,17 @@ class ReservationRequest:
         if self.day_start_ms > self.now_ms or self.day_start_ms % _MS_PER_DAY != 0:
             raise ValueError("day_start_ms must be UTC midnight and <= now_ms")
 
+    @classmethod
+    def for_now(cls, position_id: str, symbol: str, quote_asset: str, notional_quote: Decimal, now_ms: int) -> ReservationRequest:
+        return cls(
+            position_id=position_id,
+            symbol=symbol,
+            quote_asset=quote_asset,
+            notional_quote=notional_quote,
+            now_ms=now_ms,
+            day_start_ms=utc_day_start_ms(now_ms),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class RiskDecision:
@@ -93,12 +114,52 @@ class RiskDecision:
     open_positions: int
 
 
+@dataclass(frozen=True, slots=True)
+class RiskSnapshot:
+    """Read-only risk state for monitoring (panel/Telegram later); no writes, no decisions."""
+
+    quote_asset: str
+    day_start_ms: int
+    realized_pnl_today_quote: Decimal
+    open_exposure_quote: Decimal
+    open_positions: int
+    limits: RiskLimits
+
+    @property
+    def daily_loss_breached(self) -> bool:
+        return self.realized_pnl_today_quote <= -self.limits.max_daily_loss_quote
+
+    @property
+    def exposure_headroom_quote(self) -> Decimal:
+        headroom = self.limits.max_account_exposure_quote - self.open_exposure_quote
+        return headroom if headroom > 0 else Decimal("0")
+
+    @property
+    def positions_headroom(self) -> int:
+        return max(0, self.limits.max_open_positions - self.open_positions)
+
+    def as_json(self) -> str:
+        return json.dumps(
+            {
+                "quote_asset": self.quote_asset,
+                "day_start_ms": self.day_start_ms,
+                "realized_pnl_today_quote": str(self.realized_pnl_today_quote),
+                "open_exposure_quote": str(self.open_exposure_quote),
+                "open_positions": self.open_positions,
+                "max_account_exposure_quote": str(self.limits.max_account_exposure_quote),
+                "max_daily_loss_quote": str(self.limits.max_daily_loss_quote),
+                "max_open_positions": self.limits.max_open_positions,
+                "daily_loss_breached": self.daily_loss_breached,
+                "exposure_headroom_quote": str(self.exposure_headroom_quote),
+                "positions_headroom": self.positions_headroom,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+
 class RiskLedgerError(RuntimeError):
     """A risk-ledger invariant is violated or the ledger cannot be reconciled."""
-
-
-class DuplicateReservationError(RiskLedgerError):
-    """A reservation for this position_id already exists."""
 
 
 class UnsettledTerminalReservationError(RiskLedgerError):
@@ -137,70 +198,89 @@ class AccountRiskLedgerPort(Protocol):
     async def open_position_count(self, quote_asset: str) -> int: ...
     async def open_reservation_ids(self, quote_asset: str) -> tuple[str, ...]: ...
     async def position_states(self) -> Mapping[str, str]: ...
-    async def reserve(self, position_id: str, quote_asset: str, notional_quote: Decimal, now_ms: int) -> None: ...
+    async def snapshot(self, quote_asset: str, day_start_ms: int) -> tuple[Decimal, Decimal, int]: ...
     async def release(self, position_id: str, now_ms: int) -> None: ...
     async def settle(self, position_id: str, realized_pnl_quote: Decimal, now_ms: int) -> None: ...
 
 
 class AccountRiskGate:
-    """Serialize cross-symbol risk checks and durable reservations in one process."""
+    """Serialize cross-symbol risk checks; reservations persist atomically via the repo."""
 
     def __init__(self, ledger: AccountRiskLedgerPort, limits: RiskLimits) -> None:
         self._ledger = ledger
         self._limits = limits
-        self._lock = asyncio.Lock()
+        self._admission_lock = asyncio.Lock()
 
-    async def try_reserve(self, request: ReservationRequest) -> RiskDecision:
-        async with self._lock:
-            exposure = await self._ledger.open_exposure_quote(request.quote_asset)
-            pnl = await self._ledger.realized_pnl_today_quote(request.quote_asset, request.day_start_ms)
-            count = await self._ledger.open_position_count(request.quote_asset)
-            if pnl <= -self._limits.max_daily_loss_quote:
-                return RiskDecision(False, RiskRejectCode.DAILY_LOSS_LIMIT, exposure, pnl, count)
-            if count >= self._limits.max_open_positions:
-                return RiskDecision(False, RiskRejectCode.MAX_OPEN_POSITIONS, exposure, pnl, count)
-            if exposure + request.notional_quote > self._limits.max_account_exposure_quote:
-                return RiskDecision(False, RiskRejectCode.ACCOUNT_EXPOSURE_LIMIT, exposure, pnl, count)
-            await self._ledger.reserve(
-                request.position_id, request.quote_asset, request.notional_quote, request.now_ms
-            )
-            return RiskDecision(True, None, exposure + request.notional_quote, pnl, count + 1)
+    @asynccontextmanager
+    async def admission(self, request: ReservationRequest) -> AsyncIterator[RiskDecision]:
+        """Evaluate limits under the gate lock; keep the lock until the caller has
+        persisted the atomic reserve (insert_position_with_intent with risk=...)."""
+        async with self._admission_lock:
+            yield await self.evaluate(request)
+
+    async def evaluate(self, request: ReservationRequest) -> RiskDecision:
+        """Pure read: current ledger state vs limits. No writes, no reservation."""
+        exposure = await self._ledger.open_exposure_quote(request.quote_asset)
+        pnl = await self._ledger.realized_pnl_today_quote(request.quote_asset, request.day_start_ms)
+        count = await self._ledger.open_position_count(request.quote_asset)
+        if pnl <= -self._limits.max_daily_loss_quote:
+            return RiskDecision(False, RiskRejectCode.DAILY_LOSS_LIMIT, exposure, pnl, count)
+        if count >= self._limits.max_open_positions:
+            return RiskDecision(False, RiskRejectCode.MAX_OPEN_POSITIONS, exposure, pnl, count)
+        if exposure + request.notional_quote > self._limits.max_account_exposure_quote:
+            return RiskDecision(False, RiskRejectCode.ACCOUNT_EXPOSURE_LIMIT, exposure, pnl, count)
+        return RiskDecision(True, None, exposure + request.notional_quote, pnl, count + 1)
 
     async def release(self, position_id: str, now_ms: int) -> None:
+        """Operator/recovery release. Production abandon paths release atomically."""
         _require_nonempty("position_id", position_id)
         require_int_ms("now_ms", now_ms)
-        async with self._lock:
-            await self._ledger.release(position_id, now_ms)
+        await self._ledger.release(position_id, now_ms)
 
     async def settle(self, position_id: str, realized_pnl_quote: Decimal, now_ms: int) -> None:
+        """Operator/recovery settlement. Production close paths settle atomically."""
         _require_nonempty("position_id", position_id)
         require_decimal("realized_pnl_quote", realized_pnl_quote)
         require_int_ms("now_ms", now_ms)
-        async with self._lock:
-            await self._ledger.settle(position_id, realized_pnl_quote, now_ms)
+        await self._ledger.settle(position_id, realized_pnl_quote, now_ms)
+
+    async def snapshot(self, quote_asset: str, now_wall_ms: int) -> RiskSnapshot:
+        """Coherent read-only risk state for monitoring."""
+        _require_nonempty("quote_asset", quote_asset)
+        require_int_ms("now_wall_ms", now_wall_ms)
+        day_start = utc_day_start_ms(now_wall_ms)
+        pnl, exposure, count = await self._ledger.snapshot(quote_asset, day_start)
+        return RiskSnapshot(
+            quote_asset=quote_asset,
+            day_start_ms=day_start,
+            realized_pnl_today_quote=pnl,
+            open_exposure_quote=exposure,
+            open_positions=count,
+            limits=self._limits,
+        )
 
     async def reconcile_startup(self, quote_assets: Sequence[str], now_ms: int) -> tuple[str, ...]:
         """Release only reservations with no position row or ABANDONED state.
 
         CLOSED or DUST positions with OPEN reservations are NOT silently freed:
-        a close may have crashed before daily P&L settlement, or dust may still
-        represent residual exposure. Those cases require explicit reconciliation.
+        with atomic settlement they can only originate from an older process
+        version or a crash of a pre-atomic build. Those cases require explicit
+        operator reconciliation (UnsettledTerminalReservationError).
         """
         require_int_ms("now_ms", now_ms)
         states = await self._ledger.position_states()
         released: list[str] = []
-        async with self._lock:
-            for quote_asset in quote_assets:
-                _require_nonempty("quote_asset", quote_asset)
-                for position_id in await self._ledger.open_reservation_ids(quote_asset):
-                    state = states.get(position_id)
-                    if state is None or state == "ABANDONED":
-                        await self._ledger.release(position_id, now_ms)
-                        released.append(position_id)
-                    elif state in {"CLOSED", "DUST"}:
-                        raise UnsettledTerminalReservationError(
-                            f"terminal position {position_id} is {state} but its risk reservation is OPEN"
-                        )
+        for quote_asset in quote_assets:
+            _require_nonempty("quote_asset", quote_asset)
+            for position_id in await self._ledger.open_reservation_ids(quote_asset):
+                state = states.get(position_id)
+                if state is None or state == "ABANDONED":
+                    await self._ledger.release(position_id, now_ms)
+                    released.append(position_id)
+                elif state in {"CLOSED", "DUST"}:
+                    raise UnsettledTerminalReservationError(
+                        f"terminal position {position_id} is {state} but its risk reservation is OPEN"
+                    )
         return tuple(released)
 
 
@@ -215,7 +295,7 @@ ACCOUNT_RISK_ENVELOPES: Mapping[str, tuple[Decimal, Decimal]] = MappingProxyType
 
 
 def _to_decimal(name: str, value: Any) -> Decimal:
-    if isinstance(value, bool) or isinstance(value, float):
+    if isinstance(value, (bool, float)):
         raise ValueError(f"{name}: bool/float is not allowed; use a decimal string")
     if isinstance(value, Decimal):
         result = value
@@ -268,8 +348,10 @@ def realized_pnl_quote(
     Entry base-asset commissions are not added again: their quantity loss must
     already be reflected in the net quantity later sold. Exit base-asset fees
     are valued at that fill's price and deducted. Third-asset fees (for example
-    BNB) require an execution-time quote-per-asset rate; missing rates raise
-    UnpricedCommissionError rather than silently overstating P&L.
+    BNB) require ``PnlFill.commission_quote_value`` - the quote-currency value of
+    the fill's FULL commission, recorded at execution time, not a unit conversion
+    rate. Missing valuations raise UnpricedCommissionError rather than silently
+    overstating P&L.
 
     This helper is for one fully closed long position only. Partial-close and
     cross-quote FX accounting remain outside this patch set.
@@ -281,9 +363,7 @@ def realized_pnl_quote(
 
     def external_fee_quote(item: PnlFill) -> Decimal:
         if item.commission_quote_value is None:
-            raise UnpricedCommissionError(
-                f"commission in {item.fill.commission_asset} has no execution-time quote valuation"
-            )
+            raise UnpricedCommissionError(f"commission in {item.fill.commission_asset} has no execution-time quote valuation")
         return item.commission_quote_value
 
     entry_cost = sum((item.fill.qty * item.fill.price for item in entry_fills), Decimal("0"))

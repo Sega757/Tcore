@@ -24,14 +24,17 @@ from dataclasses import asdict, dataclass
 from decimal import Decimal
 from pathlib import Path
 
+from tcore.application.account_risk import AccountRiskGate, RiskLimits
 from tcore.application.coordinator import EngineCoordinator
 from tcore.application.emergency_close import EmergencyCloseUseCase
 from tcore.application.ports import BookTick, EntrySignal, OrderIntent, OrderResult
 from tcore.application.process_tick import ProcessTickUseCase
 from tcore.application.protection import ProtectionService
+from tcore.application.risk_settlement import RiskSettlementService
 from tcore.domain import fsm, ids
 from tcore.domain.model import PositionState, new_pending_position
 from tcore.domain.quantize import Fill
+from tcore.infrastructure.account_risk_repo import SqliteAccountRiskLedger
 from tcore.infrastructure.alerts import LoggingAlertSink
 from tcore.infrastructure.binance.rest import BinanceSpotRestClient
 from tcore.infrastructure.bounds import PydanticParamGate, parse_param_bounds, parse_param_proposal, to_risk_params
@@ -58,6 +61,11 @@ PARAMS_RAW = {
     "max_tick_age_ms": "1000",
 }
 HIST_EDGES_US = (50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000)
+BENCH_RISK_LIMITS = RiskLimits(
+    max_account_exposure_quote=Decimal("100000"),
+    max_daily_loss_quote=Decimal("100000"),
+    max_open_positions=50,
+)
 
 
 @dataclass(frozen=True)
@@ -173,7 +181,9 @@ async def run_benchmark(iterations: int, db_path: Path, warmup: int = 20) -> Ben
                 coordinator = EngineCoordinator(repo, clock, alerts)
                 coordinator.begin_reconcile()
                 coordinator.finish_reconcile()
-                emergency = EmergencyCloseUseCase(repo, rest, clock, coordinator, alerts)
+                risk = AccountRiskGate(SqliteAccountRiskLedger(repo.execute_read, repo.execute_write), BENCH_RISK_LIMITS)
+                settlement = RiskSettlementService(repo, rest, clock, coordinator, alerts)
+                emergency = EmergencyCloseUseCase(repo, rest, clock, coordinator, alerts, settlement)
                 protection = ProtectionService(repo, rest, clock, coordinator, emergency)
                 ticks = ProcessTickUseCase(
                     STRATEGY,
@@ -186,6 +196,8 @@ async def run_benchmark(iterations: int, db_path: Path, warmup: int = 20) -> Ben
                     params,
                     {SYMBOL: filters},
                     protection,
+                    risk,
+                    settlement,
                 )
                 # (a) isolated fsync of the protection intent transaction
                 for i in range(warmup + iterations):
@@ -216,7 +228,13 @@ async def run_benchmark(iterations: int, db_path: Path, warmup: int = 20) -> Ben
                     rest.mark_ns = 0
                     t0 = time.perf_counter_ns()
                     tick = BookTick(
-                        SYMBOL, i + 1, Decimal("59999.99"), Decimal("1"), Decimal("60000.00"), Decimal("1"), clock.now_ms()
+                        SYMBOL,
+                        i + 1,
+                        Decimal("59999.99"),
+                        Decimal("1"),
+                        Decimal("60000.00"),
+                        Decimal("1"),
+                        clock.monotonic_ms(),
                     )
                     await ticks.on_tick(tick)
                     pos = await ticks.on_entry_signal(EntrySignal(SYMBOL, f"b{i}", PARAMS_RAW))

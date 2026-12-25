@@ -1,14 +1,24 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
+
 from tcore.application.coordinator import RuntimeStatus
-from tcore.application.errors import ExchangeBanError, OrderRejectedError
+from tcore.application.errors import (
+    ExchangeApiError,
+    ExchangeBanError,
+    ExchangeGeoBlockedError,
+    OrderRejectedError,
+    StorageError,
+)
 from tcore.application.ports import OcoResult, OrderResult, OrderStatus
 from tcore.domain import ids
+from tcore.domain.errors import DomainError, StateIntegrityError
 from tcore.domain.model import PositionState
 from tcore.domain.reconcile import ReconcileAction
 from tests.application import chains
@@ -193,8 +203,27 @@ def test_protected_oco_executed_while_down_marks_closed(tmp_path: Path) -> None:
     async def body() -> None:
         env = await make_env(tmp_path)
         pos = await persist_chain(env, chains.protected(SIG))
+        # the OCO executed while the process was down: the filled leg is on the exchange
+        env.exchange.orders[OCO.take_profit_id] = OrderResult(OCO.take_profit_id, "tp-ex-1", OrderStatus.FILLED, Decimal("0.01"))
+        env.exchange.fills_by_id["tp-ex-1"] = (fill("0.01", "61200"),)
         assert await reconcile(env) is RuntimeStatus.RUNNING
-        assert (await env.repo.get_position(pos.position_id)).state is PositionState.CLOSED
+        closed = await env.repo.get_position(pos.position_id)
+        assert closed is not None and closed.state is PositionState.CLOSED
+
+        def read_ledger() -> tuple[str, Decimal]:
+            c = sqlite3.connect(env.db_path)
+            try:
+                status, pnl = c.execute(
+                    "SELECT status, realized_pnl_quote FROM account_risk_reservation WHERE position_id = ?",
+                    (pos.position_id,),
+                ).fetchone()
+                return status, Decimal(pnl)
+            finally:
+                c.close()
+
+        status, pnl = await asyncio.to_thread(read_ledger)
+        # the reservation settled atomically with the close: 0.01*(61200-60000) = +12 quote
+        assert (status, pnl) == ("SETTLED", Decimal("12"))
         await env.repo.close()
 
     run(body())
@@ -301,6 +330,157 @@ def test_reconcile_runs_only_once(tmp_path: Path) -> None:
             pass
         else:
             raise AssertionError("second reconcile must be refused")
+        await env.repo.close()
+
+    run(body())
+
+
+# ---- risk-ledger atomicity on the reconcile paths (TCORE-AUD-1.1) ------------------
+
+
+def ledger_status(db: Path, position_id: str) -> str:
+    c = sqlite3.connect(db)
+    try:
+        return str(c.execute("SELECT status FROM account_risk_reservation WHERE position_id = ?", (position_id,)).fetchone()[0])
+    finally:
+        c.close()
+
+
+def test_abandon_entry_releases_reservation_and_risk_reconcile_is_clean(tmp_path: Path) -> None:
+    async def body() -> None:
+        env = await make_env(tmp_path)
+        pos = await persist_chain(env, chains.pending(SIG))
+        rec = env.reconciler()
+        assert await rec.run() is RuntimeStatus.RUNNING
+        assert actions(rec) == [ReconcileAction.ABANDON_ENTRY]
+        assert await asyncio.to_thread(ledger_status, env.db_path, pos.position_id) == "RELEASED"
+        # repeated startup risk reconcile: nothing unsettled -> no UnsettledTerminalReservationError
+        assert await env.risk.reconcile_startup(["USDT"], env.clock.now_ms()) == ()
+        await env.repo.close()
+
+    run(body())
+
+
+def test_adopt_entry_dust_releases_reservation(tmp_path: Path) -> None:
+    async def body() -> None:
+        env = await make_env(tmp_path)
+        pos = await persist_chain(env, chains.pending(SIG))
+        env.exchange.orders[ENTRY] = OrderResult(ENTRY, "1001", OrderStatus.EXPIRED, Decimal("0.00009"))
+        env.exchange.fills_by_id["1001"] = (fill("0.00009", commission="0.00001", asset="BTC"),)
+        rec = env.reconciler()
+        assert await rec.run() is RuntimeStatus.RUNNING
+        assert actions(rec) == [ReconcileAction.ADOPT_ENTRY_RESULT]
+        assert await env.active() is None  # DUST terminal
+        assert await asyncio.to_thread(ledger_status, env.db_path, pos.position_id) == "RELEASED"
+        assert await env.risk.reconcile_startup(["USDT"], env.clock.now_ms()) == ()
+        await env.repo.close()
+
+    run(body())
+
+
+def test_mark_closed_settles_pnl_and_risk_reconcile_is_clean(tmp_path: Path) -> None:
+    async def body() -> None:
+        env = await make_env(tmp_path)
+        pos = await persist_chain(env, chains.protected(SIG))
+        env.exchange.orders[OCO.stop_loss_id] = OrderResult(OCO.stop_loss_id, "sl-ex-1", OrderStatus.FILLED, Decimal("0.01"))
+        env.exchange.fills_by_id["sl-ex-1"] = (fill("0.01", "59400"),)
+        assert await reconcile(env) is RuntimeStatus.RUNNING
+        closed = await env.repo.get_position(pos.position_id)
+        assert closed is not None and closed.state is PositionState.CLOSED
+        assert await asyncio.to_thread(ledger_status, env.db_path, pos.position_id) == "SETTLED"
+        # settled reservation is not OPEN: repeated reconcile_startup raises no RISK_LEDGER
+        assert await env.risk.reconcile_startup(["USDT"], env.clock.now_ms()) == ()
+        await env.repo.close()
+
+    run(body())
+
+
+def test_mark_closed_without_exit_fills_halts_fail_closed(tmp_path: Path) -> None:
+    async def body() -> None:
+        env = await make_env(tmp_path)
+        pos = await persist_chain(env, chains.protected(SIG))
+        # OCO gone, balance gone, but neither leg can be resolved with fills on the exchange
+        assert await reconcile(env) is RuntimeStatus.HALTED_NEEDS_RECONCILE
+        assert env.coordinator.halt_reason == "RISK_SETTLEMENT_UNAVAILABLE"
+        closed = await env.repo.get_position(pos.position_id)
+        assert closed is not None and closed.state is PositionState.CLOSED  # state integrity first
+        assert await asyncio.to_thread(ledger_status, env.db_path, pos.position_id) == "OPEN"  # left for review
+        await env.repo.close()
+
+    run(body())
+
+
+# ---- halt-code priority inside the per-symbol loop (TCORE-AUD-1.8) -----------------
+
+
+def _patch_repo_failure(monkeypatch: object, env: Env, exc: Exception) -> None:
+    async def fail(*a: object, **k: object) -> None:
+        raise exc
+
+    monkeypatch.setattr(env.repo, "update_order_status", fail)  # type: ignore[attr-defined]
+
+
+def _not_found_script() -> list[OrderResult]:
+    return [OrderResult(ENTRY, None, OrderStatus.NOT_FOUND, Decimal(0))] * 3
+
+
+def test_storage_error_halts_reconcile_failed_storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def body() -> None:
+        env = await make_env(tmp_path)
+        await persist_chain(env, chains.pending(SIG))
+        env.exchange.query_script[ENTRY] = _not_found_script()
+        _patch_repo_failure(monkeypatch, env, StorageError("disk gone"))
+        assert await reconcile(env) is RuntimeStatus.HALTED_NEEDS_RECONCILE
+        assert env.coordinator.halt_reason == "RECONCILE_FAILED_STORAGE"
+        assert "RECONCILE_FAILED_STORAGE" in env.alerts.codes()
+        await env.repo.close()
+
+    run(body())
+
+
+def test_domain_error_halts_reconcile_failed_domain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def body() -> None:
+        env = await make_env(tmp_path)
+        await persist_chain(env, chains.pending(SIG))
+        env.exchange.query_script[ENTRY] = _not_found_script()
+        _patch_repo_failure(monkeypatch, env, DomainError("bad domain state"))
+        assert await reconcile(env) is RuntimeStatus.HALTED_NEEDS_RECONCILE
+        assert env.coordinator.halt_reason == "RECONCILE_FAILED_DOMAIN"
+        await env.repo.close()
+
+    run(body())
+
+
+def test_state_integrity_error_keeps_state_corruption(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def body() -> None:
+        env = await make_env(tmp_path)
+        await persist_chain(env, chains.pending(SIG))
+        env.exchange.query_script[ENTRY] = _not_found_script()
+        _patch_repo_failure(monkeypatch, env, StateIntegrityError("hash mismatch"))
+        assert await reconcile(env) is RuntimeStatus.HALTED_NEEDS_RECONCILE
+        assert env.coordinator.halt_reason == "STATE_CORRUPTION"
+        await env.repo.close()
+
+    run(body())
+
+
+def test_geoblocked_during_reconcile_keeps_specific_code(tmp_path: Path) -> None:
+    async def body() -> None:
+        env = await make_env(tmp_path)
+        env.exchange.script["get_open_order_ids"] = [ExchangeGeoBlockedError("451")]
+        assert await reconcile(env) is RuntimeStatus.HALTED_NEEDS_RECONCILE
+        assert env.coordinator.halt_reason == "EXCHANGE_GEOBLOCKED"
+        await env.repo.close()
+
+    run(body())
+
+
+def test_non_halting_exchange_error_halts_reconcile_failed_exchange(tmp_path: Path) -> None:
+    async def body() -> None:
+        env = await make_env(tmp_path)
+        env.exchange.script["get_open_order_ids"] = [ExchangeApiError(-1021, "timestamp", 400)]
+        assert await reconcile(env) is RuntimeStatus.HALTED_NEEDS_RECONCILE
+        assert env.coordinator.halt_reason == "RECONCILE_FAILED_EXCHANGE"
         await env.repo.close()
 
     run(body())

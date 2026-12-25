@@ -31,6 +31,7 @@ from tcore.application.ports import (
     RiskParams,
 )
 from tcore.application.protection import ProtectionService
+from tcore.application.risk_settlement import RiskSettlementService
 from tcore.application.startup_reconcile import managed_balance
 from tcore.domain import fsm, ids
 from tcore.domain.errors import StateIntegrityError
@@ -259,7 +260,8 @@ async def resolve(
     await repo.update_position_with_intent(protecting, position.version, intent)
     audit_id = await _audit(repo, clock, position, action, {**evidence, "net_qty": str(net), "oco_attempt": attempt})
     coordinator = EngineCoordinator(repo, clock, alerts)
-    emergency = EmergencyCloseUseCase(repo, rest, clock, coordinator, alerts)
+    settlement = RiskSettlementService(repo, rest, clock, coordinator, alerts)
+    emergency = EmergencyCloseUseCase(repo, rest, clock, coordinator, alerts, settlement)
     protection = ProtectionService(repo, rest, clock, coordinator, emergency)
     final = await protection.submit(protecting, prices.stop_limit_price, filters)
     detail = f"OCO attempt {attempt}: TP {prices.take_profit_price} / SL {prices.stop_price} for {net}"

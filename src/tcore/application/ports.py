@@ -1,7 +1,8 @@
-"""Ports owned by the application layer (storage + clock part).
+"""Ports owned by the application layer: storage, clock, exchange, alerts, params,
+signals and the risk DTOs (reservation, limits, decisions).
 
 Journal/audit records are application DTOs: they describe persistence facts,
-not domain invariants. Exchange port is added in the exchange slice.
+not domain invariants.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
-from tcore.domain import ids
+from tcore.domain import ids, timing
 from tcore.domain.errors import InvariantViolationError
 from tcore.domain.model import Position
 from tcore.domain.quantize import Fill, SymbolFilters, require_decimal
@@ -135,9 +136,29 @@ class AuditRecord:
 
 @runtime_checkable
 class ClockPort(Protocol):
-    def now_ms(self) -> int: ...
+    def now_ms(self) -> int:
+        """Wall-clock epoch milliseconds: exchange timestamps, audit rows, config."""
+        ...
+
+    def monotonic_ms(self) -> int:
+        """Monotonic milliseconds: elapsed-time decisions (tick freshness, rate-limit pauses).
+
+        Never mixed with now_ms(): a wall-clock jump must not un-stale a tick or cut a pause.
+        """
+        ...
 
     async def sleep_ms(self, ms: int) -> None: ...
+
+
+@runtime_checkable
+class RateBudgetPort(Protocol):
+    """Read-only view of observed exchange rate-budget counters (TCORE-AUD-1.2).
+
+    Implemented by the REST client's RateLimitBudget; the coordinator consults it to
+    degrade entries BEFORE a 429 arrives.
+    """
+
+    def should_degrade(self, now_monotonic_ms: int) -> bool: ...
 
 
 class AlertSeverity(str, Enum):
@@ -183,13 +204,42 @@ class ParamGatePort(Protocol):
     def check(self, raw: Mapping[str, Any]) -> RiskParams: ...
 
 
+@dataclass(frozen=True, slots=True)
+class RiskReservation:
+    """Write-ahead risk reservation (TCORE-AUD-1.1): committed in the SAME SQLite
+    transaction as insert_position_with_intent, never as a separate step."""
+
+    position_id: str
+    quote_asset: str
+    notional_quote: Decimal
+    reserved_at_ms: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.position_id, str) or not self.position_id:
+            raise InvariantViolationError("position_id must be a non-empty str")
+        if not isinstance(self.quote_asset, str) or not self.quote_asset:
+            raise InvariantViolationError("quote_asset must be a non-empty str")
+        require_decimal("notional_quote", self.notional_quote, positive=True)
+        _check_ms("reserved_at_ms", self.reserved_at_ms)
+
+
 @runtime_checkable
 class StateRepositoryPort(Protocol):
     async def insert_position(self, position: Position) -> None: ...
 
     async def insert_position_with_intent(
-        self, position: Position, intent: OrderIntent, audit: AuditRecord | None = None
+        self,
+        position: Position,
+        intent: OrderIntent,
+        audit: AuditRecord | None = None,
+        risk: RiskReservation | None = None,
     ) -> int | None: ...
+
+    async def update_position_with_settlement(
+        self, position: Position, expected_version: int, realized_pnl_quote: Decimal, now_ms: int
+    ) -> None: ...
+
+    async def update_position_with_release(self, position: Position, expected_version: int, now_ms: int) -> None: ...
 
     async def count_orders_with_status(self, status: OrderStatus) -> int: ...
 
@@ -245,23 +295,28 @@ class OcoResult:
 
 @dataclass(frozen=True, slots=True)
 class BookTick:
+    """Top-of-book tick. received_monotonic_ms is captured in the monotonic domain
+    at socket-parse time (TCORE-AUD-1.12): freshness checks compare monotonic to
+    monotonic, so wall-clock steps cannot fake tick age."""
+
     symbol: str
     update_id: int
     bid: Decimal
     bid_qty: Decimal
     ask: Decimal
     ask_qty: Decimal
-    received_at_ms: int
+    received_monotonic_ms: int
 
     def __post_init__(self) -> None:
         for name in ("bid", "ask"):
             require_decimal(name, getattr(self, name), positive=True)
         for name in ("bid_qty", "ask_qty"):
             require_decimal(name, getattr(self, name), non_negative=True)
-        _check_ms("received_at_ms", self.received_at_ms)
+        _check_ms("received_monotonic_ms", self.received_monotonic_ms)
 
-    def age_ms(self, now_ms: int) -> int:
-        return max(0, now_ms - self.received_at_ms)
+    def age_ms(self, now_monotonic_ms: int) -> int:
+        """Elapsed ms in the monotonic domain; a reversed reading raises (clock-domain defect)."""
+        return timing.age_ms(now_monotonic_ms, self.received_monotonic_ms)
 
 
 @runtime_checkable

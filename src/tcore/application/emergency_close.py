@@ -6,7 +6,11 @@ Invariants:
 - the attempt index advances ONLY after a definitive non-execution (REJECTED, or a
   final EXPIRED/CANCELED/REJECTED status). OrderOutcomeUnknownError never advances:
   the same cid is queried first. Unresolvable uncertainty => RECONCILE_MISMATCH + HALT;
-- partial executions are summed from the journal; the remainder is re-sold.
+- executed quantity is tracked PER ATTEMPT: a resolved attempt carries the exchange's
+  CUMULATIVE executed qty for its cid, which REPLACES any stale journaled value, so a
+  stuck UNKNOWN/ACKED row can never be counted twice;
+- only attempts with a real execution (executed_qty > 0) enter the settlement; the
+  remainder is re-sold until dust.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from tcore.application.ports import (
     OrderStatus,
     StateRepositoryPort,
 )
+from tcore.application.risk_settlement import RiskSettlementService
 from tcore.domain import fsm, ids
 from tcore.domain.errors import InvariantViolationError
 from tcore.domain.model import Position, PositionState
@@ -43,28 +48,37 @@ class EmergencyCloseUseCase:
         clock: ClockPort,
         coordinator: EngineCoordinator,
         alerts: AlertPort,
+        settlement: RiskSettlementService,
     ) -> None:
         self._repo = repo
         self._exchange = exchange
         self._clock = clock
         self._coordinator = coordinator
         self._alerts = alerts
+        self._settlement = settlement
 
     async def run(self, position: Position, filters: SymbolFilters) -> Position:
         if position.state is not PositionState.EMERGENCY_EXIT:
             raise InvariantViolationError(f"emergency close requires EMERGENCY_EXIT, got {position.state.value}")
         p = position
         entries = {e.attempt: e for e in await self._repo.get_orders_for_position(p.position_id) if e.leg is ids.Leg.EMERGENCY}
-        sold = sum((e.executed_qty for e in entries.values()), Decimal(0))
+        # Executed quantity per attempt. Rows still in PENDING_STATUSES are NOT counted
+        # from the journal: their resolved result carries the exchange's cumulative
+        # executed qty, which replaces the dict value (no double count of a stuck
+        # UNKNOWN/ACKED row that already journaled a partial executed_qty).
+        filled_by_attempt: dict[int, Decimal] = {
+            attempt: e.executed_qty for attempt, e in entries.items() if e.status not in PENDING_STATUSES
+        }
         try:
             reference = await self._exchange.get_reference_price(p.symbol)
         except ExchangeError as exc:
             return await self._give_up(p, f"reference price unavailable: {exc}")
 
         for attempt in range(ids.MAX_ATTEMPT + 1):
+            sold = sum(filled_by_attempt.values(), Decimal(0))
             remaining = self._remaining(p, sold, filters)
             if is_dust(remaining, reference, filters):
-                return await self._close(p, remaining)
+                return await self._close(p, remaining, filters)
             cid = ids.client_order_id(p.strategy_id, p.symbol, p.signal_id, ids.Leg.EMERGENCY, attempt)
             entry = entries.get(attempt)
             try:
@@ -83,7 +97,7 @@ class EmergencyCloseUseCase:
                 elif entry.status in PENDING_STATUSES:
                     result = await self._resolve(p.symbol, cid)
                 else:
-                    continue  # already final and already counted in `sold`
+                    continue  # already final and already counted in filled_by_attempt
             except OrderRejectedError as exc:
                 await journal_status(self._repo, self._clock, cid, OrderStatus.REJECTED, exc.exchange_code)
                 await self._alerts.alert(AlertSeverity.WARNING, "EMERGENCY_REJECTED", f"attempt {attempt}: {exc}")
@@ -93,11 +107,13 @@ class EmergencyCloseUseCase:
             if result is None:
                 return await self._give_up(p, f"attempt {attempt}: outcome of {cid} unresolved")
             await journal_result(self._repo, self._clock, result)
-            sold += result.executed_qty
+            # the exchange reports the cumulative executed qty for this cid: replace, never add
+            filled_by_attempt[attempt] = result.executed_qty
 
+        sold = sum(filled_by_attempt.values(), Decimal(0))
         remaining = self._remaining(p, sold, filters)
         if is_dust(remaining, reference, filters):
-            return await self._close(p, remaining)
+            return await self._close(p, remaining, filters)
         return await self._give_up(p, f"{remaining} still unsold after {ids.MAX_ATTEMPT + 1} attempts")
 
     @staticmethod
@@ -116,9 +132,19 @@ class EmergencyCloseUseCase:
         result, _ = await resolve_order(self._exchange, self._clock, symbol, cid)
         return result if result.status in FINAL_STATUSES else None
 
-    async def _close(self, p: Position, residual: Decimal) -> Position:
-        closed = fsm.transition(p, fsm.ExitFilled(), self._clock.now_ms())
-        await self._repo.update_position(closed, p.version)
+    async def _close(self, p: Position, residual: Decimal, filters: SymbolFilters) -> Position:
+        # CLOSED + realized daily P&L in one transaction; unresolvable P&L halts fail-closed.
+        # Exit order ids are re-read from the journal AFTER the sell: journal_result persisted
+        # the exchange ids of the emergency market orders. Only EMERGENCY rows with a real
+        # execution (executed_qty > 0) count: canceled/expired attempts carry no fills and
+        # would otherwise raise a false RISK_SETTLEMENT_UNAVAILABLE.
+        rows = await self._repo.get_orders_for_position(p.position_id)
+        exit_ids = tuple(
+            dict.fromkeys(
+                e.exchange_order_id for e in rows if e.leg is ids.Leg.EMERGENCY and e.exchange_order_id and e.executed_qty > 0
+            )
+        )
+        closed = await self._settlement.close_with_settlement(p, exit_exchange_order_ids=exit_ids, filters=filters)
         if residual > 0:
             await self._alerts.alert(AlertSeverity.WARNING, "DUST_RESIDUAL", f"{p.symbol}: {residual} left unsold")
         return closed

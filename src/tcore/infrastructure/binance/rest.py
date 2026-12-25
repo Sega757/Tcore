@@ -19,6 +19,7 @@ UNVERIFIED in this session); they are isolated in the request builders below.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import Callable, Sequence
 from decimal import Decimal
@@ -33,6 +34,7 @@ from tcore.application.errors import (
     ExchangeApiError,
     ExchangeAuthError,
     ExchangeBanError,
+    ExchangeGeoBlockedError,
     ExchangeProtocolError,
     ExchangeUnavailableError,
     OrderOutcomeUnknownError,
@@ -52,6 +54,7 @@ from tcore.infrastructure.binance.signing import (
     build_signed_query,
     fmt_decimal,
 )
+from tcore.infrastructure.rate_limit import DEFAULT_RATE_LIMIT_PAUSE_MS, RateLimitBudget
 
 _REJECT_CODES = frozenset({-2010, -1013})
 _AUTH_CODES = frozenset({-2014, -2015, -1022})
@@ -86,6 +89,7 @@ class BinanceSpotRestClient:
         recv_window_ms: int = DEFAULT_RECV_WINDOW_MS,
         max_rtt_ms: int = DEFAULT_MAX_RTT_MS,
         monotonic_ms: Callable[[], int] = _monotonic_ms,
+        rate_budget: RateLimitBudget | None = None,
     ) -> None:
         if timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
@@ -94,6 +98,8 @@ class BinanceSpotRestClient:
         self._secret = api_secret.encode("utf-8")
         self._timeout = aiohttp.ClientTimeout(total=timeout_s)
         self._session: aiohttp.ClientSession | None = None
+        self._monotonic = monotonic_ms
+        self.rate_budget = rate_budget if rate_budget is not None else RateLimitBudget()
         self.time = TimeSync(self._fetch_server_time, monotonic_ms, max_rtt_ms, recv_window_ms)
 
     # ---- lifecycle -----------------------------------------------------------------
@@ -126,6 +132,19 @@ class BinanceSpotRestClient:
     async def get_symbol_filters(self, symbol: str) -> SymbolFilters:
         data = await self._request("GET", "/api/v3/exchangeInfo", [("symbol", symbol)], signed=False, mutating=False)
         return mapping.parse_symbol_filters(data, symbol)
+
+    async def get_rate_limits(self) -> list[dict[str, Any]]:
+        """exchangeInfo rateLimits (REQUEST_WEIGHT / ORDERS) for proactive budgeting (TCORE-AUD-1.2).
+
+        One full exchangeInfo call at startup (weight ~20); the runner fails closed when
+        the exchange does not publish its limits.
+        """
+        data = await self._request("GET", "/api/v3/exchangeInfo", [], signed=False, mutating=False)
+        obj = mapping.as_object(data, "exchangeInfo")
+        limits = obj.get("rateLimits")
+        if not isinstance(limits, list):
+            raise ExchangeProtocolError("exchangeInfo.rateLimits missing or not a list")
+        return limits
 
     async def place_entry_ioc(self, symbol: str, client_order_id: str, quantity: Decimal, limit_price: Decimal) -> OrderResult:
         self._check_cid(client_order_id)
@@ -316,7 +335,19 @@ class BinanceSpotRestClient:
             if mutating:
                 raise OrderOutcomeUnknownError(f"{method} {path}: {type(exc).__name__}") from exc
             raise ExchangeUnavailableError(f"{method} {path}: {type(exc).__name__}") from exc
-        return self._handle_response(method, path, status, headers, body, mutating)
+        self._observe_budget(headers)
+        try:
+            return self._handle_response(method, path, status, headers, body, mutating)
+        except RateLimitExceededError as exc:
+            pause = exc.retry_after_ms if exc.retry_after_ms is not None else DEFAULT_RATE_LIMIT_PAUSE_MS
+            self.rate_budget.note_rate_limit(self._monotonic(), pause)
+            raise
+
+    def _observe_budget(self, headers: Any) -> None:
+        """Feed observed X-MBX-USED-* counters into the proactive budget (TCORE-AUD-1.2)."""
+        with contextlib.suppress(ValueError):
+            # monotonic reversal is impossible within one process; budget must never break trading I/O
+            self.rate_budget.observe_headers(headers, self._monotonic())
 
     @staticmethod
     def _handle_response(method: str, path: str, status: int, headers: Any, body: str, mutating: bool) -> Any:
@@ -332,6 +363,9 @@ class BinanceSpotRestClient:
             raise ExchangeBanError(f"{where}: HTTP 418 IP banned, retry_after_ms={_retry_after_ms(headers)}")
         if status == 403:
             raise ExchangeBanError(f"{where}: HTTP 403 WAF/forbidden")
+        if status == 451:
+            # typically plain text/HTML without a JSON error code (TCORE-AUD-1.6)
+            raise ExchangeGeoBlockedError(f"{where}: HTTP 451 unavailable for legal reasons")
         if status == 429 or code == CODE_TOO_MANY_REQUESTS:
             raise RateLimitExceededError(f"{where}: HTTP {status} {msg}", _retry_after_ms(headers))
         if code in _UNKNOWN_CODES or status >= 500:

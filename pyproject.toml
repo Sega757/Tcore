@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tcore"
-version = "0.1.0"
+version = "0.2.2"
 description = "Low-latency spot trading core (paper/testnet)"
 requires-python = ">=3.12"
-dependencies = ["pydantic>=2.6,<3", "aiohttp>=3.11,<4"]
+dependencies = ["pydantic>=2.6,<3", "aiohttp>=3.11,<4", "yarl>=1.9,<2"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10"]

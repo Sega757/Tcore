@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, TypeVar
 
+from tcore.application.account_risk import RiskLimits
 from tcore.application.coordinator import RuntimeStatus
 from tcore.domain.model import Position
 from tcore.infrastructure.alerts import LoggingAlertSink
@@ -67,6 +68,7 @@ def settings_for(ep: SimEndpoints, db: Path, **overrides: Any) -> RuntimeSetting
         shutdown_grace_s=10.0,
         breakout_window=5,
         breakout_bps=Decimal("5"),
+        account_risk=RiskLimits(Decimal("100000"), Decimal("100000"), 50),
     )
     return replace(base, **overrides) if overrides else base
 

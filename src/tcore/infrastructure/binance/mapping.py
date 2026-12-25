@@ -191,7 +191,8 @@ def parse_open_order_ids(data: Any) -> tuple[str, ...]:
     return tuple(text(_obj(o, "openOrder"), "clientOrderId", "openOrder") for o in data)
 
 
-def parse_book_ticker(data: Any, expected_symbol: str, received_at_ms: int) -> BookTick:
+def parse_book_ticker(data: Any, expected_symbol: str, received_monotonic_ms: int) -> BookTick:
+    """Build a tick stamped in the monotonic domain at socket-parse time (TCORE-AUD-1.12)."""
     msg = _obj(data, "bookTicker")
     symbol = text(msg, "s", "bookTicker")
     if symbol != expected_symbol:
@@ -204,7 +205,7 @@ def parse_book_ticker(data: Any, expected_symbol: str, received_at_ms: int) -> B
             bid_qty=dec(msg, "B", "bookTicker"),
             ask=dec(msg, "a", "bookTicker"),
             ask_qty=dec(msg, "A", "bookTicker"),
-            received_at_ms=received_at_ms,
+            received_monotonic_ms=received_monotonic_ms,
         )
     except DomainError as exc:
         raise ExchangeProtocolError(f"bookTicker: {exc}") from exc

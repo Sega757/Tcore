@@ -497,3 +497,24 @@ def test_entry_intent_and_audit_commit_atomically(db: Path) -> None:
         await repo.close()
 
     run(body())
+
+
+# ---- exchange order id / OCO list id preservation -----------------------------------
+
+
+def test_update_order_status_none_keeps_journaled_exchange_id(db: Path) -> None:
+    """A later journaling pass without an exchange id (e.g. ACK with None, TCORE-AUD-1.9
+    companion) must never wipe the previously stored exchange order id / OCO list id."""
+
+    async def scenario() -> tuple[str | None, str]:
+        async with SqliteStateRepository(db) as repo:
+            p = pending()
+            list_cid = ids.client_order_id(p.strategy_id, p.symbol, p.signal_id, ids.Leg.PROTECT_OCO, 0)
+            await repo.insert_position(p)
+            await repo.record_order_intent(intent(p, ids.Leg.PROTECT_OCO, 0, list_cid))
+            await repo.update_order_status(OrderStatusUpdate(list_cid, OrderStatus.ACKED, "777", Decimal(0), None, T0 + 1))
+            await repo.update_order_status(OrderStatusUpdate(list_cid, OrderStatus.ACKED, None, Decimal(0), None, T0 + 2))
+            row = (await repo.get_orders_for_position(p.position_id))[0]
+            return row.exchange_order_id, row.status.value
+
+    assert run(scenario()) == ("777", "ACKED")

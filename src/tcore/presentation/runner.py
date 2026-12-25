@@ -22,22 +22,28 @@ import random
 from collections.abc import Awaitable, Callable
 from enum import IntEnum
 
+from tcore.application.account_risk import AccountRiskGate
 from tcore.application.coordinator import REASON_SHUTDOWN, EngineCoordinator, RuntimeStatus
 from tcore.application.emergency_close import EmergencyCloseUseCase
 from tcore.application.errors import ExchangeError, FeedClosedError, FeedStalledError
 from tcore.application.ports import AlertPort, AlertSeverity, BookTick, ClockPort, SignalSourcePort
 from tcore.application.process_tick import ProcessTickUseCase
 from tcore.application.protection import ProtectionService
+from tcore.application.risk_settlement import RiskSettlementService
 from tcore.application.startup_reconcile import StartupReconcileUseCase
 from tcore.application.strategy import BreakoutSignalSource
 from tcore.domain.model import PositionState
 from tcore.domain.quantize import SymbolFilters
 from tcore.domain.reconcile import ReconcileDecision
+from tcore.infrastructure.account_risk_repo import RiskLedgerError as LedgerError
+from tcore.infrastructure.account_risk_repo import SqliteAccountRiskLedger
 from tcore.infrastructure.alerts import LoggingAlertSink
 from tcore.infrastructure.binance.rest import BinanceSpotRestClient
 from tcore.infrastructure.binance.ws import BookTickerStream
 from tcore.infrastructure.bounds import PydanticParamGate, to_risk_params
 from tcore.infrastructure.clock import SystemClock
+from tcore.infrastructure.rate_limit import RateLimitBudget, limits_from_exchange_info
+from tcore.infrastructure.single_instance import SingleInstanceLock
 from tcore.infrastructure.sqlite_repo import SqliteStateRepository
 from tcore.presentation.settings import RuntimeSettings
 
@@ -86,6 +92,8 @@ class Runner:
         self._stream_factory = stream_factory or self._default_stream
         self._stop = asyncio.Event()
         self._opened = False
+        self._instance_lock: SingleInstanceLock | None = None
+        self.risk: AccountRiskGate | None = None
         self.repo: SqliteStateRepository | None = None
         self.rest: BinanceSpotRestClient | None = None
         self.coordinator: EngineCoordinator | None = None
@@ -101,18 +109,35 @@ class Runner:
         return BookTickerStream(self.settings.ws_url, symbol, self.clock, read_timeout_s=self.settings.ws_read_timeout_s)
 
     async def open(self) -> RuntimeStatus:
-        """Fail-fast initialisation + mandatory startup reconcile."""
+        """Fail-fast initialisation + mandatory startup reconcile.
+
+        Order matters (fail-closed): single-instance lock -> storage -> exchange ->
+        rate budget -> risk ledger reconcile -> per-symbol reconcile. No market data
+        is read before every gate has passed.
+        """
         s = self.settings
         self._opened = True
+        self._instance_lock = SingleInstanceLock(str(s.db_path))
+        self._instance_lock.acquire()  # TCORE-AUD-1.7: a second process refuses instead of corrupting
         self.repo = SqliteStateRepository(s.db_path)
         await self.repo.initialize()  # opens and verifies WAL/synchronous=FULL pragmas
         self.rest = BinanceSpotRestClient(s.rest_url, s.api_key, s.api_secret, timeout_s=s.http_timeout_s)
         await self.rest.open()
         await self.rest.sync_time()
         self.filters = {sym: await self.rest.get_symbol_filters(sym) for sym in s.symbols}
+        rate_limits = await self.rest.get_rate_limits()  # TCORE-AUD-1.2: fail-closed on missing limits
+        weight_limits = limits_from_exchange_info(rate_limits, "REQUEST_WEIGHT")
+        order_limits = limits_from_exchange_info(rate_limits, "ORDERS")
+        if not weight_limits or not order_limits:
+            raise ExchangeError("exchangeInfo did not publish REQUEST_WEIGHT/ORDERS limits; refusing to trade blind")
+        self.rest.rate_budget = RateLimitBudget(weight_limits=weight_limits, order_limits=order_limits)
         params = to_risk_params(s.params)
-        self.coordinator = EngineCoordinator(self.repo, self.clock, self.alerts)
-        emergency = EmergencyCloseUseCase(self.repo, self.rest, self.clock, self.coordinator, self.alerts)
+        self.risk = AccountRiskGate(
+            SqliteAccountRiskLedger(self.repo.execute_read, self.repo.execute_write), s.risk_limits_or_fail()
+        )
+        self.coordinator = EngineCoordinator(self.repo, self.clock, self.alerts, rate_budget=self.rest.rate_budget)
+        settlement = RiskSettlementService(self.repo, self.rest, self.clock, self.coordinator, self.alerts)
+        emergency = EmergencyCloseUseCase(self.repo, self.rest, self.clock, self.coordinator, self.alerts, settlement)
         protection = ProtectionService(self.repo, self.rest, self.clock, self.coordinator, emergency)
         self.ticks = ProcessTickUseCase(
             s.strategy_id,
@@ -125,7 +150,12 @@ class Runner:
             params,
             self.filters,
             protection,
+            self.risk,
+            settlement,
         )
+        await self._risk_reconcile()
+        if self.coordinator.is_halted:
+            return self.coordinator.status  # HALTED_AT_START exit path (code 3)
         reconciler = StartupReconcileUseCase(
             s.symbols,
             self.repo,
@@ -136,12 +166,25 @@ class Runner:
             params,
             protection,
             emergency,
+            settlement,
             reserved=s.reserved_balances,
         )
         status = await reconciler.run()
         self.decisions = reconciler.decisions
         log.info("startup reconcile: %s\n%s", status.value, format_decisions(self.decisions))
         return status
+
+    async def _risk_reconcile(self) -> None:
+        """Free orphan/ABANDONED reservations; refuse to start on unsettled terminal ones."""
+        assert self.risk is not None and self.coordinator is not None
+        quote_assets = sorted({self.filters[sym].quote_asset for sym in self.settings.symbols})
+        try:
+            released = await self.risk.reconcile_startup(quote_assets, self.clock.now_ms())
+        except LedgerError as exc:
+            await self.coordinator.halt("RISK_LEDGER", str(exc))
+            raise
+        if released:
+            log.info("risk reconcile: released orphan reservations %s", released)
 
     async def run(self) -> ExitCode:
         try:
@@ -204,6 +247,9 @@ class Runner:
         if self.repo is not None:
             await self.repo.close()
             self.repo = None
+        if self._instance_lock is not None:
+            self._instance_lock.release()
+            self._instance_lock = None
 
     # ---- loops ----------------------------------------------------------------------------------
 

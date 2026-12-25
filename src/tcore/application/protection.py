@@ -1,8 +1,11 @@
 """ProtectionService: FILLED -> PROTECTING (+ OCO intent, atomic) -> OCO -> PROTECTED_SL_TP.
 
 OCO rejected       -> EMERGENCY_EXIT and EmergencyCloseUseCase immediately.
-OCO outcome unknown -> query the take-profit leg by cid; not found -> resubmit once with the
-                       same ids (safe: ids are unique among open orders); still unknown -> HALT.
+OCO outcome unknown -> query the take-profit leg by cid, then the stop-loss leg; both
+                       not found -> resubmit once with the same ids (safe: ids are unique
+                       among open orders); a leg already FILLED/CANCELED/EXPIRED/REJECTED
+                       is never silently ACKed -> PROTECTION_UNRESOLVED + HALT (fail closed,
+                       startup reconcile reclassifies with a fresh snapshot).
 """
 
 from __future__ import annotations
@@ -28,6 +31,12 @@ from tcore.domain.errors import InvariantViolationError
 from tcore.domain.model import Position, PositionState
 from tcore.domain.pricing import protection_prices
 from tcore.domain.quantize import SymbolFilters, stop_limit_price_for_sell
+
+# Terminal leg outcomes after an unknown OCO submission: the protection already executed
+# (FILLED) or is gone (CANCELED/EXPIRED/REJECTED). Such a leg is never silently ACKed
+# into PROTECTED_SL_TP. PARTIALLY_FILLED is deliberately NOT here: partial OCO-leg
+# semantics stay UNVERIFIED until the live Testnet run (R&D Track 1).
+_GONE_OR_DONE = frozenset({OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.EXPIRED, OrderStatus.REJECTED})
 
 
 class ProtectionService:
@@ -99,10 +108,23 @@ class ProtectionService:
             await journal_status(self._repo, self._clock, oco.list_id, OrderStatus.UNKNOWN)
             leg, _ = await resolve_order(self._exchange, self._clock, protecting.symbol, oco.take_profit_id)
             if leg.status is OrderStatus.NOT_FOUND:
-                if resubmitted:
-                    await self._coordinator.halt("PROTECTION_UNRESOLVED", f"{protecting.symbol}: OCO outcome unknown twice")
-                    return protecting
-                return await self.submit(protecting, stop_limit_price, filters, resubmitted=True)
+                # the TP leg does not exist: the OCO may still be resting on the SL leg
+                leg, _ = await resolve_order(self._exchange, self._clock, protecting.symbol, oco.stop_loss_id)
+                if leg.status is OrderStatus.NOT_FOUND:
+                    if resubmitted:
+                        await self._coordinator.halt("PROTECTION_UNRESOLVED", f"{protecting.symbol}: OCO outcome unknown twice")
+                        return protecting
+                    return await self.submit(protecting, stop_limit_price, filters, resubmitted=True)
+            if leg.status in _GONE_OR_DONE:
+                # protection already executed or gone: ACKing would claim PROTECTED_SL_TP for a
+                # filled/cancelled defense. Fail closed; the startup reconcile reclassifies the
+                # PROTECTING position with a fresh snapshot (MARK_CLOSED / SUBMIT_PROTECTION).
+                await self._coordinator.halt(
+                    "PROTECTION_UNRESOLVED",
+                    f"{protecting.symbol}: OCO leg {leg.client_order_id} is {leg.status.value} after unknown outcome",
+                )
+                return protecting
+            # leg still open on the exchange (NEW or PARTIALLY_FILLED): the OCO is alive
             return await self._acknowledge(protecting, oco.list_id, None)
         return await self._acknowledge(protecting, oco.list_id, res.order_list_id)
 

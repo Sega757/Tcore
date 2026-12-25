@@ -10,11 +10,12 @@ the runtime only reaches RUNNING if every symbol reconciled cleanly.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from decimal import Decimal
 
 from tcore.application.coordinator import EngineCoordinator, RuntimeStatus
 from tcore.application.emergency_close import EmergencyCloseUseCase
-from tcore.application.errors import ExchangeError, StorageError
+from tcore.application.errors import ExchangeError, OrderNotFoundError, StorageError
 from tcore.application.orders import (
     FINAL_STATUSES,
     QUERY_ATTEMPTS,
@@ -35,6 +36,7 @@ from tcore.application.ports import (
     StateRepositoryPort,
 )
 from tcore.application.protection import ProtectionService
+from tcore.application.risk_settlement import RiskSettlementService
 from tcore.domain import fsm, ids
 from tcore.domain.errors import DomainError, StateIntegrityError
 from tcore.domain.model import Position, PositionState
@@ -70,6 +72,7 @@ class StartupReconcileUseCase:
         params: RiskParams,
         protection: ProtectionService,
         emergency: EmergencyCloseUseCase,
+        settlement: RiskSettlementService,
         reserved: Mapping[str, Decimal] | None = None,
     ) -> None:
         missing = [s for s in symbols if s not in filters]
@@ -84,6 +87,7 @@ class StartupReconcileUseCase:
         self._params = params
         self._protection = protection
         self._emergency = emergency
+        self._settlement = settlement
         self._reserved = dict(reserved or {})
         self.decisions: list[tuple[str, ReconcileDecision]] = []
 
@@ -107,9 +111,23 @@ class StartupReconcileUseCase:
             async with self._coordinator.lock(symbol):
                 try:
                     await self._reconcile_symbol(symbol, by_symbol.get(symbol))
-                except (ExchangeError, StorageError, DomainError) as exc:
+                except ExchangeError as exc:
+                    # handle_error keeps the specific priorities (STATE_CORRUPTION impossible here;
+                    # halting exchange codes EXCHANGE_AUTH/BAN/GEOBLOCKED/PROTOCOL land first).
+                    # For a non-halting exchange error it only warns, so the reconcile verdict is
+                    # the dedicated RECONCILE_FAILED_EXCHANGE, not a silent UNEXPECTED_ERROR.
                     await self._coordinator.handle_error(exc, self._exchange)
-                    await self._coordinator.halt("RECONCILE_FAILED", f"{symbol}: {type(exc).__name__}: {exc}")
+                    if not self._coordinator.is_halted:
+                        await self._coordinator.halt("RECONCILE_FAILED_EXCHANGE", f"{symbol}: {type(exc).__name__}: {exc}")
+                except StorageError as exc:
+                    # halt() is first-wins: handle_error would halt UNEXPECTED_ERROR before the
+                    # specific code could land (TCORE-AUD-1.8). Halt directly.
+                    await self._coordinator.halt("RECONCILE_FAILED_STORAGE", f"{symbol}: {type(exc).__name__}: {exc}")
+                except StateIntegrityError as exc:
+                    # before the DomainError branch: integrity keeps its dedicated code
+                    await self._coordinator.halt("STATE_CORRUPTION", str(exc))
+                except DomainError as exc:
+                    await self._coordinator.halt("RECONCILE_FAILED_DOMAIN", f"{symbol}: {type(exc).__name__}: {exc}")
             if self._coordinator.is_halted:
                 break
         return self._coordinator.finish_reconcile()
@@ -166,14 +184,26 @@ class StartupReconcileUseCase:
         if position is None:
             await self._coordinator.halt("RECONCILE_INVARIANT", f"{action.value} without position")
             return
-        now = self._clock.now_ms
+        now_ms = self._clock.now_ms()  # one reading per step (UTC midnight must not skew mid-transaction)
         if action is A.RETRY_ENTRY_QUERY:
             await self._coordinator.halt("ENTRY_UNRESOLVED", f"{position.symbol}: {decision.reason}")
         elif action in (A.ADOPT_ENTRY_RESULT, A.ABANDON_ENTRY, A.ACK_PROTECTION, A.MARK_CLOSED):
             if decision.event is None:
                 raise DomainError(f"{action.value} without event")
-            nxt = fsm.transition(position, decision.event, now())
-            await self._repo.update_position(nxt, position.version)
+            if action is A.MARK_CLOSED:
+                # CLOSED + realized daily P&L in one transaction (RiskSettlementService).
+                # Without real exit fills it closes and halts fail-closed, leaving the
+                # reservation OPEN for the operator - never an unpriced silent P&L.
+                exit_ids = await self._exit_exchange_order_ids(position, now_ms)
+                await self._settlement.close_with_settlement(position, exit_exchange_order_ids=exit_ids, filters=filters)
+                return
+            nxt = fsm.transition(position, decision.event, now_ms)
+            if nxt.state in (PositionState.ABANDONED, PositionState.DUST):
+                # terminal without exposure: the risk reservation is released in the SAME
+                # transaction as the FSM step (TCORE-AUD-1.1); no OPEN reservation survives
+                await self._repo.update_position_with_release(nxt, position.version, now_ms)
+            else:
+                await self._repo.update_position(nxt, position.version)
             if action is A.ACK_PROTECTION:
                 await self._ack_journal(nxt)
             if nxt.state is PositionState.FILLED:
@@ -200,6 +230,35 @@ class StartupReconcileUseCase:
         if not fills:
             raise DomainError(f"{position.symbol}: no fills for entry {entry.exchange_order_id}")
         return fills
+
+    async def _exit_exchange_order_ids(self, position: Position, now_ms: int) -> tuple[str, ...]:
+        """Real exit order ids for the settlement of a MARK_CLOSED position.
+
+        EMERGENCY journal rows first (a crash after emergency market sells), then the
+        OCO legs of the latest protection attempt: the FILLED leg is resolved by cid
+        and journaled onto the OCO list row (same as sync_protected). An empty result
+        makes RiskSettlementService halt fail-closed (RISK_SETTLEMENT_UNAVAILABLE).
+        """
+        rows = await self._repo.get_orders_for_position(position.position_id)
+        emergency = tuple(
+            dict.fromkeys(
+                e.exchange_order_id for e in rows if e.leg is ids.Leg.EMERGENCY and e.exchange_order_id and e.executed_qty > 0
+            )
+        )
+        if emergency:
+            return emergency
+        oco = await current_oco_ids(self._repo, position)
+        for leg_cid in (oco.take_profit_id, oco.stop_loss_id):
+            leg = await self._exchange.query_order(position.symbol, leg_cid)
+            if leg.status is not OrderStatus.FILLED or leg.exchange_order_id is None:
+                continue
+            # defensive: no list row to journal onto; settlement still works from exchange fills
+            with suppress(OrderNotFoundError):
+                await self._repo.update_order_status(
+                    OrderStatusUpdate(oco.list_id, OrderStatus.FILLED, None, leg.executed_qty, None, now_ms)
+                )
+            return (leg.exchange_order_id,)
+        return ()
 
     async def _ack_journal(self, position: Position) -> None:
         oco = await current_oco_ids(self._repo, position)

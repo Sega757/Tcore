@@ -1,34 +1,20 @@
 """SQLite adapter for the account-risk ledger (TCORE-AUD-1.1).
 
-Writes are injected through the repository's single writer thread. Money is
-stored as canonical Decimal text and summed in Python Decimal; SQLite SUM(TEXT)
-can coerce values to REAL and is therefore deliberately avoided.
+The table DDL lives in schema.sql and is applied idempotently with the rest of
+the storage schema. Writes are injected through the repository's single writer
+thread (execute_write runs inside BEGIN IMMEDIATE ... COMMIT). Money is stored
+as canonical Decimal text and summed in Python Decimal; SQLite SUM(TEXT) can
+coerce values to REAL and is therefore deliberately avoided.
 """
+
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from decimal import Decimal, InvalidOperation
 
-ReadFn = Callable[[str, tuple[object, ...]], Awaitable[Sequence[tuple[object, ...]]]]
+ReadFn = Callable[[str, tuple[object, ...]], Awaitable[tuple[tuple[object, ...], ...]]]
 WriteFn = Callable[[str, tuple[object, ...]], Awaitable[int]]
-
-SCHEMA_STATEMENTS: tuple[str, ...] = (
-    """CREATE TABLE IF NOT EXISTS account_risk_reservation (
-        position_id TEXT PRIMARY KEY,
-        quote_asset TEXT NOT NULL CHECK (length(quote_asset) BETWEEN 2 AND 12),
-        notional_quote TEXT NOT NULL,
-        status TEXT NOT NULL CHECK (status IN ('OPEN','RELEASED','SETTLED')),
-        reserved_ts_ms INTEGER NOT NULL CHECK (reserved_ts_ms >= 0),
-        closed_ts_ms INTEGER CHECK (closed_ts_ms IS NULL OR closed_ts_ms >= 0),
-        realized_pnl_quote TEXT
-    )""",
-    """CREATE INDEX IF NOT EXISTS ix_risk_reservation_open
-        ON account_risk_reservation(quote_asset, status) WHERE status = 'OPEN'""",
-    """CREATE INDEX IF NOT EXISTS ix_risk_reservation_settled_ts
-        ON account_risk_reservation(quote_asset, closed_ts_ms) WHERE status = 'SETTLED'""",
-)
-ACCOUNT_RISK_SCHEMA_SQL = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
 
 
 class RiskLedgerError(RuntimeError):
@@ -39,9 +25,19 @@ class DuplicateReservationError(RiskLedgerError):
     """A reservation for this position_id already exists."""
 
 
-async def ensure_schema(write: WriteFn) -> None:
-    for statement in SCHEMA_STATEMENTS:
-        await write(statement, ())
+def _money(raw: object, what: str) -> Decimal:
+    """Parse a stored decimal string; a non-string cell is corruption, fail closed."""
+    if isinstance(raw, bytes):
+        raw = raw.decode("ascii")
+    if not isinstance(raw, str):
+        raise RiskLedgerError(f"{what}: expected decimal text, got {type(raw).__name__}")
+    try:
+        value = Decimal(raw)
+    except InvalidOperation as exc:
+        raise RiskLedgerError(f"{what}: invalid stored decimal {raw!r}") from exc
+    if not value.is_finite():
+        raise RiskLedgerError(f"{what}: non-finite stored decimal {raw!r}")
+    return value
 
 
 class SqliteAccountRiskLedger:
@@ -55,11 +51,8 @@ class SqliteAccountRiskLedger:
             (quote_asset,),
         )
         total = Decimal("0")
-        for (raw,) in rows:
-            try:
-                total += Decimal(str(raw))
-            except InvalidOperation as exc:
-                raise RiskLedgerError(f"invalid stored notional {raw!r}") from exc
+        for row in rows:
+            total += _money(row[0], "notional_quote")
         return total
 
     async def realized_pnl_today_quote(self, quote_asset: str, day_start_ms: int) -> Decimal:
@@ -69,13 +62,10 @@ class SqliteAccountRiskLedger:
             (quote_asset, day_start_ms),
         )
         total = Decimal("0")
-        for (raw,) in rows:
-            if raw is None:
+        for row in rows:
+            if row[0] is None:
                 raise RiskLedgerError("SETTLED reservation has NULL realized_pnl_quote")
-            try:
-                total += Decimal(str(raw))
-            except InvalidOperation as exc:
-                raise RiskLedgerError(f"invalid stored realized P&L {raw!r}") from exc
+            total += _money(row[0], "realized_pnl_quote")
         return total
 
     async def open_position_count(self, quote_asset: str) -> int:
@@ -85,7 +75,10 @@ class SqliteAccountRiskLedger:
         )
         if not rows:
             raise RiskLedgerError("COUNT query returned no row")
-        return int(rows[0][0])
+        value = rows[0][0]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise RiskLedgerError(f"COUNT returned non-integer {type(value).__name__}")
+        return value
 
     async def open_reservation_ids(self, quote_asset: str) -> tuple[str, ...]:
         rows = await self._read(
@@ -99,7 +92,23 @@ class SqliteAccountRiskLedger:
         rows = await self._read("SELECT position_id, state FROM positions_state", ())
         return {str(row[0]): str(row[1]) for row in rows}
 
+    async def snapshot(self, quote_asset: str, day_start_ms: int) -> tuple[Decimal, Decimal, int]:
+        """One coherent read of (realized P&L today, open exposure, open positions).
+
+        Reads run on the single storage thread, so the three values are mutually
+        consistent as of one serialized point in time.
+        """
+        pnl = await self.realized_pnl_today_quote(quote_asset, day_start_ms)
+        exposure = await self.open_exposure_quote(quote_asset)
+        count = await self.open_position_count(quote_asset)
+        return pnl, exposure, count
+
     async def reserve(self, position_id: str, quote_asset: str, notional_quote: Decimal, now_ms: int) -> None:
+        """Standalone reservation write.
+
+        Production entry flow never calls this: it reserves atomically inside
+        insert_position_with_intent. Kept for operator/recovery tooling.
+        """
         try:
             await self._write(
                 "INSERT INTO account_risk_reservation "
@@ -124,26 +133,30 @@ class SqliteAccountRiskLedger:
         if row[0] != "OPEN":
             return
         changed = await self._write(
-            "UPDATE account_risk_reservation SET status = 'RELEASED', closed_ts_ms = ? "
-            "WHERE position_id = ? AND status = 'OPEN'",
+            "UPDATE account_risk_reservation SET status = 'RELEASED', closed_ts_ms = ? WHERE position_id = ? AND status = 'OPEN'",
             (now_ms, position_id),
         )
         if changed != 1:
             raise RiskLedgerError(f"reservation {position_id} changed concurrently during release")
 
     async def settle(self, position_id: str, realized_pnl_quote: Decimal, now_ms: int) -> None:
+        """Standalone settlement. Production close paths settle atomically with the
+        FSM transition via update_position_with_settlement; this remains for
+        operator reconciliation of pre-existing inconsistencies."""
         row = await self._status_row(position_id)
         if row is None:
             raise RiskLedgerError(f"unknown reservation: {position_id}")
         status, pnl_raw = row[0], row[1]
         if status == "SETTLED":
-            try:
-                same = Decimal(str(pnl_raw)) == realized_pnl_quote
-            except InvalidOperation:
-                same = False
+            same = False
+            if isinstance(pnl_raw, str):
+                try:
+                    same = Decimal(pnl_raw) == realized_pnl_quote
+                except InvalidOperation:
+                    same = False
             if same:
                 return
-            raise RiskLedgerError(f"settle conflict for {position_id}: {pnl_raw} vs {realized_pnl_quote}")
+            raise RiskLedgerError(f"settle conflict for {position_id}: {pnl_raw!r} vs {realized_pnl_quote}")
         if status == "RELEASED":
             raise RiskLedgerError(
                 f"cannot settle released reservation {position_id}; a later fill requires operator reconciliation"

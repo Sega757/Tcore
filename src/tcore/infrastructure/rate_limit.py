@@ -5,12 +5,13 @@ only after one full interval has elapsed since their last observation. This is
 intentionally conservative: it can keep the entry gate degraded longer than
 Binance's fixed window, but it never resumes early based on an assumed reset.
 """
+
 from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation, ROUND_CEILING
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 
 _WEIGHT_PREFIX = "X-MBX-USED-WEIGHT-"
 _ORDER_PREFIX = "X-MBX-ORDER-COUNT-"
@@ -31,12 +32,10 @@ def _require_ms(name: str, value: int) -> int:
 def _header_counters(headers: Mapping[str, str], prefix: str) -> dict[str, int]:
     out: dict[str, int] = {}
     for key, value in headers.items():
-        if not isinstance(key, str) or not isinstance(value, str):
-            continue
         upper = key.upper()
         if not upper.startswith(prefix):
             continue
-        window = upper[len(prefix):]
+        window = upper[len(prefix) :]
         if not _WINDOW_RE.fullmatch(window):
             continue
         try:
@@ -196,21 +195,15 @@ class RateLimitBudget:
 
     def over_threshold(self, now_monotonic_ms: int) -> tuple[str, ...]:
         """Weight windows at or above threshold (legacy name retained for callers)."""
-        return tuple(sorted(
-            window for window, ratio in self.weight_utilization(now_monotonic_ms).items()
-            if ratio >= self.throttle_ratio
-        ))
+        return tuple(
+            sorted(window for window, ratio in self.weight_utilization(now_monotonic_ms).items() if ratio >= self.throttle_ratio)
+        )
 
     def order_over_threshold(self, now_monotonic_ms: int) -> tuple[str, ...]:
-        return tuple(sorted(
-            window for window, ratio in self.order_utilization(now_monotonic_ms).items()
-            if ratio >= self.throttle_ratio
-        ))
+        return tuple(
+            sorted(window for window, ratio in self.order_utilization(now_monotonic_ms).items() if ratio >= self.throttle_ratio)
+        )
 
     def should_degrade(self, now_monotonic_ms: int) -> bool:
         now = self._accept_now("now_monotonic_ms", now_monotonic_ms)
-        return (
-            self.is_paused(now)
-            or bool(self.over_threshold(now))
-            or bool(self.order_over_threshold(now))
-        )
+        return self.is_paused(now) or bool(self.over_threshold(now)) or bool(self.order_over_threshold(now))

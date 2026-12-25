@@ -1,4 +1,5 @@
 """Risk covered: stale/unused counters and rate exhaustion before 429."""
+
 from decimal import Decimal
 
 import pytest
